@@ -23,6 +23,7 @@ LABELS={
     'paused':'Wartung, Wiederherstellung oder Aufnahme gesperrt',
     'not_one_worker':'Genau eine bestätigte Aufnahme erforderlich',
     'background_busy':'Archivierung oder Produktion aktiv',
+    'guard_cooldown':'RAM-Schutz: Zusatzstart vorübergehend gesperrt',
     'metrics_missing':'RAM-/CPU-Messung fehlt oder ist veraltet',
     'progress_missing':'Aufnahmefortschritt fehlt oder ist veraltet',
     'render_active':'Clip-Produktion aktiv oder wartet',
@@ -125,6 +126,8 @@ class Probe:
         now=time.time();active=len(supervisor.active);key=None;progress={}
         blocked=bool(recovery_pending or maintenance.blocked or not supervisor.execute or not enabled(db))
         busy=bool(busy or maintenance.orphan_groups)
+        guard=getattr(supervisor,'capture_guard',None)
+        cooldown=guard.cooldown_remaining() if guard is not None else 0
         if active==1:
             jid=next(iter(supervisor.active))
             row=db.execute("SELECT attempts,status FROM clip_jobs WHERE id=?",(jid,)).fetchone()
@@ -132,6 +135,11 @@ class Probe:
                 key=(jid,row[0]);progress=diagnostics.current.get(f'{jid}:{row[0]}',{}) if diagnostics is not None else {}
         out=self.observe(now=now,key=key,active=active,blocked=blocked,busy=busy,
                          metrics=read_metrics(db_path),progress=progress)
+        if cooldown:
+            self.reset()
+            out.update(reason='guard_cooldown' if not blocked else 'paused',
+                       estimate_positive=False,observed_s=0,sample_count=0)
+        out['guard_cooldown_s']=cooldown
         path=cache_path(db_path);tmp=path.with_suffix('.tmp')
         tmp.write_text(json.dumps(out,allow_nan=False),encoding='utf-8');tmp.replace(path)
         return {'reason':out['reason'],'observed_s':out['observed_s'],'estimate_positive':out['estimate_positive'],'second_worker_enabled':False}
@@ -148,6 +156,7 @@ def form(db_path,state):
             '<p><b>'+escape(LABELS.get(reason,LABELS['unavailable']))+'</b></p>'
             '<p>Produktives Limit: 1 Aufnahme. Mehrfachreservierung vorbereitet; zweite Aufnahme noch nicht freigegeben.</p>'
             '<p>Messfenster: '+span+' | Zusatzreserve (Schätzung): 180 MiB</p>'
+            '<p>RAM-Schutz: '+(str(int(d['guard_cooldown_s']))+' Sek. Zusatzstart-Sperre' if number(d.get('guard_cooldown_s')) and d['guard_cooldown_s'] else 'Zusatzstart weiterhin nicht freigegeben')+'</p>'
             '<p>RAM-Spitze im Messfenster: '+mb('raw_peak_bytes')+' | Arbeitssatz-Spitze: '+mb('working_peak_bytes')+'</p>'
             '<p>CPU-Stichprobenmittel (Anteil am Limit): '+percent('cpu_mean_percent')+' | Momentan: '+percent('cpu_percent')+'</p>'
             '<p>Vorprüfung, kein Nachweis für zwei gleichzeitig laufende Streams.</p></section>').encode('utf-8')

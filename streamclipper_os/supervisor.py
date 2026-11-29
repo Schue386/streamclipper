@@ -18,7 +18,8 @@ from stream_monitor import connect, now
 from clip_jobs import prepare, plan_next
 from clip_importer import import_completed
 from control import enabled as control_enabled
-from resource_guard import cloud_profile, may_launch, start_worker_watch
+from resource_guard import cloud_profile, may_launch
+from capture_guard import CaptureGuard, PRIMARY_ERROR
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS worker_runs (
@@ -161,6 +162,7 @@ class Supervisor:
         self.timeout=timeout;self.execute=execute
         self.spawn=popen_factory or subprocess.Popen
         self.active={}
+        self.capture_guard = None
         self.reservation_owner = uuid.uuid4().hex
         self.persistent_jobs = False
         self.archive_busy = False
@@ -294,7 +296,7 @@ class Supervisor:
                 with self.db:self.db.execute('UPDATE worker_runs SET heartbeat_at=? WHERE job_id=?',(now(),job_id))
                 continue
             if getattr(proc, '_sc_memory_stop', False):
-                error = 'RAM-Schutz: Aufnahmegruppe notgestoppt'
+                error = getattr(proc, '_sc_memory_reason', None) or PRIMARY_ERROR
             status='completed' if code==0 and error is None else 'failed'
             live_result = None
             if self.persistent_jobs:
@@ -469,7 +471,9 @@ class Supervisor:
                                     (job_id,getattr(proc,'pid',None),now(),now(),time.time()+self.timeout,str(logpath)))
                 self.active[job_id]=(proc,deadline)
                 if self.persistent_jobs and cloud_profile():
-                    start_worker_watch(proc, job_id)
+                    if self.capture_guard is None:
+                        self.capture_guard = CaptureGuard()
+                    self.capture_guard.register(proc, job_id)
                 launched.append(job_id)
         return {'enabled':control_enabled(self.db),'active':len(self.active),'launched':launched,'finished':stopped+completed,'imports':imported,'storage_blocked':storage_blocked,'memory_blocked':memory_blocked}
 
@@ -489,6 +493,9 @@ class Supervisor:
                 self.db.execute('UPDATE worker_runs SET exit_code=?,ended_at=? WHERE job_id=?',
                                 (proc.returncode,now(),job_id))
             del self.active[job_id]
+        if self.capture_guard is not None:
+            self.capture_guard.close()
+            self.capture_guard = None
 
 def main():
     p=argparse.ArgumentParser(description='StreamClipper OS v6 single-host supervisor')

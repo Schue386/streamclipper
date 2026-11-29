@@ -98,6 +98,7 @@ def error_text(value):
         if tail in ('no_media','capture_incomplete','summary_missing','summary_incomplete','summary_missing_or_invalid'):
             return value
     if value in ('Clipping timeout exceeded','RAM-Schutz: Aufnahmegruppe notgestoppt',
+        'RAM-Schutz: Zusatzaufnahme entlastet',
         'Source rights unavailable','Source permission revoked or disabled',
         'Previous recording interrupted; stop confirmed','Recording blocked before spawn',
         'Supervisor stopped; inspect output before retry'):

@@ -305,7 +305,7 @@ def main():
                 else:
                     set_enabled(db, True)
                     print("PRODUCTION: ENABLED", flush=True)
-                print("PRODUCTION: v60.7.5b PILOT recording_limit_min=30 worker_timeout_s=2700 workers=1 sequential_cycles=1 dashboard_recovery=1 low_memory_profile=1 job_diagnostics=1 shared_production_slot=1 maintenance=1 process_state_check=1 production_early_guard=1 staged_export=1 highlight_spool=1 highlight_archive=1 staged_worker=1 staged_worker_auto=1 idle_only=1 capacity_probe=1 parallel_reservation_staged=1 parallel_enabled=0", flush=True)
+                print("PRODUCTION: v60.7.5c PILOT recording_limit_min=30 worker_timeout_s=2700 workers=1 sequential_cycles=1 dashboard_recovery=1 low_memory_profile=1 job_diagnostics=1 shared_production_slot=1 maintenance=1 process_state_check=1 production_early_guard=1 staged_export=1 highlight_spool=1 highlight_archive=1 staged_worker=1 staged_worker_auto=1 idle_only=1 capacity_probe=1 parallel_reservation_staged=1 shared_capture_guard=1 parallel_enabled=0", flush=True)
 
         recovery_pending = bool(args.persistent_history and args.execute and active)
         recovery_uncertain = False
