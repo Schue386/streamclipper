@@ -42,6 +42,14 @@ class Ring:
         self._lists = []  # [path, characters already read]
         self._lock = threading.Lock()
         self.deleted = 0
+        self.total_segments = 0
+        self._discarded = 0
+        self._discarded_end = 0.0
+        self._first_wall = None
+        self._last_observed_mono = None
+        self._pause_count = 0
+        self._pause_max_s = 0.0
+        self._clock = time.monotonic
 
     def watch(self, csv_path: Path) -> None:
         """Read this segment list (one per ingest attempt) on every poll()."""
@@ -58,28 +66,79 @@ class Ring:
     def last_wall(self):
         return self.segments[-1].wall if self.segments else None
 
+    def pending_segments(self, analyzed: int) -> list:
+        """Absolute cursor: a compacted prefix must never change analysis counters."""
+        with self._lock:
+            if not self._discarded <= analyzed <= self.total_segments:
+                raise ValueError("Invalid absolute segment cursor")
+            return list(self.segments[analyzed - self._discarded:])
+
+    def compact_processed(self, analyzed: int) -> int:
+        """Forget only deleted, analyzed prefix entries; retain the final timing anchor."""
+        with self._lock:
+            if not self._discarded <= analyzed <= self.total_segments:
+                raise ValueError("Invalid absolute segment cursor")
+            n = 0
+            for seg in self.segments[:min(analyzed-self._discarded, max(0,len(self.segments)-1))]:
+                if not seg.deleted:
+                    break
+                self._own.discard(seg.path)
+                self._discarded_end = seg.end
+                n += 1
+            if n:
+                del self.segments[:n]
+                self._discarded += n
+            return n
+
+    def coverage(self):
+        """Local observation timing, not source PTS or proof of media loss."""
+        with self._lock:
+            data = {"retained_segment_index":len(self.segments),
+                    "compacted_segment_index":self._discarded}
+            if self._first_wall is not None:
+                data.update(first_segment_at=self._first_wall,
+                            observed_segment_pauses=self._pause_count,
+                            longest_observed_pause_s=round(self._pause_max_s,1),
+                            segment_observation_age_s=round(max(0,self._clock()-self._last_observed_mono),1))
+            return data
+
     def poll(self, now: float = None) -> list:
         """New complete segments from the watched lists, in order (stream times assigned here)."""
-        now = time.time() if now is None else now
         new = []
         with self._lock:
+            now = time.time() if now is None else now
             for entry in self._lists:
                 path, pos = entry
                 try:
-                    text = path.read_text(encoding="utf-8", errors="replace")
+                    # Byte offsets, rather than rereading the entire growing CSV each poll.
+                    with path.open("rb") as f:
+                        f.seek(pos)
+                        chunk = f.read()
                 except OSError:
                     continue
-                chunk = text[pos:]
-                done = chunk.rfind("\n") + 1  # only complete lines; ffmpeg may be mid-write
+                done = chunk.rfind(b"\n") + 1  # only complete lines; ffmpeg may be mid-write
                 if done <= 0:
                     continue
                 entry[1] = pos + done
-                for line in chunk[:done].splitlines():
+                for line in chunk[:done].decode("utf-8", errors="replace").splitlines():
                     seg = self._parse(line, now)
                     if seg is not None:
                         self.segments.append(seg)
                         self._own.add(seg.path)
+                        self.total_segments += 1
                         new.append(seg)
+            if new:
+                observed = self._clock()
+                if self._first_wall is None:
+                    self._first_wall = now
+                elif self._last_observed_mono is not None:
+                    interval = max(0.0, observed - self._last_observed_mono)
+                    # No estimate of missing media: delayed analysis and buffered input
+                    # can also cause pauses in local segment observation.
+                    if interval > 30.0:
+                        self._pause_count += 1
+                        self._pause_max_s = max(self._pause_max_s, interval)
+                self._last_observed_mono = observed
         return new
 
     def _parse(self, line: str, now: float):
@@ -102,25 +161,35 @@ class Ring:
         p = Path(path).resolve()
         return p.parent == self.dir and bool(SEG_RE.match(p.name)) and p in self._own
 
-    def prune(self, keep_s: float = None) -> int:
-        """Delete own segments that ended more than keep_s before the buffered end. Returns how many."""
-        cutoff = self.end - (self.keep_s if keep_s is None else keep_s)
-        n = 0
-        for seg in self.segments:
-            if seg.deleted or seg.end > cutoff:
-                continue
-            if self.owns(seg.path):
-                try:
-                    seg.path.unlink()
-                except FileNotFoundError:
-                    pass
-                seg.deleted = True
-                n += 1
-        self.deleted += n
-        return n
+    def prune(self, keep_s: float = None, *, analyzed=None) -> int:
+        """Delete only processed segments outside the required media window."""
+        with self._lock:
+            if analyzed is None:
+                analyzed = self.total_segments
+            if not self._discarded <= analyzed <= self.total_segments:
+                raise ValueError("Invalid absolute segment cursor")
+            count = analyzed-self._discarded
+            if not count:
+                return 0
+            cutoff = self.segments[count-1].end - (self.keep_s if keep_s is None else keep_s)
+            n = 0
+            for seg in self.segments[:count]:
+                if seg.deleted or seg.end > cutoff:
+                    continue
+                if self.owns(seg.path):
+                    try:
+                        seg.path.unlink()
+                    except FileNotFoundError:
+                        pass
+                    seg.deleted = True
+                    n += 1
+            self.deleted += n
+            return n
 
     def select(self, a: float, b: float) -> list:
         """Segments that overlap [a, b], in order. Raises when one of them was already deleted."""
+        if a < self._discarded_end and b > 0:
+            raise ToolError("Requested window has already left the ring buffer.", "use a larger --buffer-min")
         segs = [s for s in self.segments if s.end > a and s.start < b]
         if any(s.deleted for s in segs):
             raise ToolError(

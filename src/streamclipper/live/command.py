@@ -76,7 +76,8 @@ class LiveRun:
                 "phase": self.progress_phase,
                 "buffered_s": round(self.ring.end, 1),
                 "analyzed_s": round(self.engine.end, 1),
-                "segments": len(self.ring.segments),
+                "segments": self.ring.total_segments,
+                **self.ring.coverage(),
                 "analyzed_segments": self.done_segs,
                 "judged_moments": len(self.engine.judged),
                 "selected_moments": len(self.engine.moments),
@@ -113,7 +114,7 @@ class LiveRun:
     def process_new(self) -> int:
         """Analyse every segment not seen yet; then emit ready moments and prune the ring."""
         self.ring.poll()
-        new = self.ring.segments[self.done_segs :]
+        new = self.ring.pending_segments(self.done_segs)
         for seg in new:
             self.engine.feed(seg)
             self.done_segs += 1
@@ -121,7 +122,8 @@ class LiveRun:
             self.write_progress()
         if new:
             self.emit(self.engine.analyze(self._chat_msgs()))
-            self.ring.prune()
+            self.ring.prune(analyzed=self.done_segs)
+            self.ring.compact_processed(self.done_segs)
             if self.ring.end >= self.next_status:
                 self.next_status = self.ring.end + 60.0
                 chat = f" | chat {self.chat.count} msgs" if self.chat is not None else ""
@@ -192,7 +194,9 @@ class LiveRun:
         summary = {
             "buffered_s": round(self.ring.end, 1),
             "wall_s": round(time.time() - self.t_start, 1),
-            "segments": len(self.ring.segments),
+            "segments": self.ring.total_segments,
+            **self.ring.coverage(),
+            "last_segment_at": self.ring.last_wall(),
             "segments_deleted": self.ring.deleted,
             "windows_deleted": getattr(self.worker, "windows_deleted", 0),
             "disk_gb": round(self.check_disk(), 2),

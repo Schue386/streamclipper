@@ -12,6 +12,8 @@ from zoneinfo import ZoneInfo
 FIELDS = ('buffered_s','analyzed_s','segments','analyzed_segments','judged_moments',
           'selected_moments','clips','failed_or_skipped','gate_pass','reconnects',
           'last_segment_at','last_analysis_at','working_sample_peak_bytes',
+          'first_segment_at','observed_segment_pauses','longest_observed_pause_s',
+          'segment_observation_age_s','retained_segment_index','compacted_segment_index',
           'production_waiting','production_active','production_deferred',
           'production_ram_stops','production_metrics_unavailable','production_working_peak_bytes')
 PHASES = {'starting','recording','stopping','finishing','finished'}
@@ -255,6 +257,18 @@ def render_diagnostics(data,now=None):
             ('Arbeitssatz während Produktion (Stichproben-Peak)',
              f"{p['production_working_peak_bytes']/1024**2:.1f} MiB" if p.get('production_working_peak_bytes') else None),
             ('Wiederanlauf-Hinweis' if st in ('running','queued') and j.get('error')=='Previous recording interrupted; stop confirmed' else 'Fehler',j.get('error')),('Exit-Code',j.get('exit_code'))]
+        fields.extend([('Erste Segmentmeldung',date(p.get('first_segment_at'))),
+            ('Beobachtete Segmentpausen über 30 Sek.',p.get('observed_segment_pauses')),
+            ('Längste beobachtete Segmentpause',duration(p.get('longest_observed_pause_s'))),
+            ('Segmentindex im RAM / bereinigt',f"{p.get('retained_segment_index','–')} / {p.get('compacted_segment_index','–')}")])
+        if st=='running' and not unconfirmed and p.get('phase')=='recording':
+            fields.append(('Segmentalter bei letzter Fortschrittsmessung',duration(p.get('segment_observation_age_s'))))
+        previous=next((r for r in history if r['id']==j['id'] and r['attempt']==j['attempt']-1),None)
+        if previous is not None:
+            last=previous.get('progress',{}).get('last_segment_at')
+            first=p.get('first_segment_at')
+            if type(last) in (int,float) and type(first) in (int,float) and first>=last:
+                fields.append(('Zeit zwischen Segmentmeldungen der Zyklen',duration(first-last)))
         content=''.join(line(a,b) for a,b in fields)
         heading=escape(f"#{j['id']} – {j['channel']} · {unconfirmed if st=='running' and unconfirmed else label(st)}",quote=True)
         h.append(f'<details {"open" if st=="running" else ""} style="margin:10px 0;padding:12px;border:1px solid #334156;border-radius:10px"><summary>{heading}</summary><div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(135px,1fr));gap:10px;margin-top:12px;overflow-wrap:anywhere">{content}</div></details>')
@@ -264,9 +278,12 @@ def render_diagnostics(data,now=None):
         title=f"#{r['id']} – {r['channel']} · Zyklus {r['attempt']} · {label(r['status'])}"
         fields=[('Start',date(r.get('started_at'))),('Ende',date(r.get('finished_at') or r.get('ended_at'))),
             ('Erfasste Medien',duration(p.get('buffered_s'))),('Bewertete Momente',p.get('judged_moments')),
+            ('Erste / letzte Segmentmeldung',date(p.get('first_segment_at'))+' / '+date(p.get('last_segment_at'))),
+            ('Beobachtete Segmentpausen über 30 Sek.',p.get('observed_segment_pauses')),
+            ('Längste beobachtete Segmentpause',duration(p.get('longest_observed_pause_s'))),
             ('Clips',p.get('clips')),('Fehler',r.get('error')),('Exit-Code',r.get('exit_code'))]
         history_html.append('<details><summary>'+escape(title)+'</summary>'+''.join(line(a,b) for a,b in fields)+'</details>')
     sync='Turso-Historie: '+(date(data.get('remote_at')) if data.get('remote_at') else 'noch nicht geladen')
     if data.get('error'): sync+=' · Synchronisierung gestört'
     if data.get('pending'): sync+=' · '+str(data['pending'])+' Fortschrittsstände noch nicht bestätigt'
-    return '<section><h2>Letzte Aufträge</h2><p class="note">'+escape(sync)+' · Strich = nicht gemessen. Mediendauer ist nicht gleich lückenlose Streamabdeckung.</p>'+(''.join(h) or '<p>Keine Aufträge</p>')+'<details style="margin-top:16px"><summary>Gespeicherte Aufnahmehistorie (bis zu 60 ältere Zyklen)</summary>'+(''.join(history_html) or '<p>Keine älteren Zyklen geladen.</p>')+'</details></section>'
+    return '<section><h2>Letzte Aufträge</h2><p class="note">'+escape(sync)+' · Strich = nicht gemessen. Mediendauer ist nicht gleich lückenlose Streamabdeckung. Segmentpausen sind lokale Beobachtungsabstände, keine nachgewiesenen Medienverluste.</p>'+(''.join(h) or '<p>Keine Aufträge</p>')+'<details style="margin-top:16px"><summary>Gespeicherte Aufnahmehistorie (bis zu 60 ältere Zyklen)</summary>'+(''.join(history_html) or '<p>Keine älteren Zyklen geladen.</p>')+'</details></section>'

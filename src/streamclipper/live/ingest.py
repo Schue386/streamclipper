@@ -191,6 +191,9 @@ class Ingest:
 
     def _spawn(self, attempt: int, hls_url: str = None) -> Path:
         csv_path = self.ring.dir / ("live.csv" if attempt == 0 else f"live_{attempt:02d}.csv")
+        # Index the final completed lines of the previous muxer before numbering
+        # a reconnect. The ring lock serializes this with the analysis poll.
+        self.ring.poll()
         cmds = pipeline_cmds(self.kind, self.url, csv_path, self.ring.dir, self.ring.next_number(), hls_url)
         self.ring.watch(csv_path)
         procs = []
@@ -264,7 +267,7 @@ class Ingest:
         hls_url = None
         try:
             while not self._stop.is_set():
-                n_before = len(self.ring.segments)
+                n_before = self.ring.total_segments
                 t_start = time.time()
                 csv_path = self._spawn(attempt, hls_url)
                 why = self._wait_attempt(t_start)
@@ -279,7 +282,7 @@ class Ingest:
                     with self._lock:
                         self._close_logs(self._procs)
                 time.sleep(1.5)  # the segment muxer writes the last list line on exit
-                produced = len(self.ring.segments) > n_before or _csv_lines(csv_path) > 0
+                produced = self.ring.total_segments > n_before or _csv_lines(csv_path) > 0
                 if self.kind == "file":
                     self.end_reason = "the source file has been played to the end"
                     break
