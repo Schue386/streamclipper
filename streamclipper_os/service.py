@@ -305,7 +305,7 @@ def main():
                 else:
                     set_enabled(db, True)
                     print("PRODUCTION: ENABLED", flush=True)
-                print("PRODUCTION: v60.7.4c PILOT recording_limit_min=30 worker_timeout_s=2700 workers=1 sequential_cycles=1 dashboard_recovery=1 low_memory_profile=1 job_diagnostics=1 shared_production_slot=1 maintenance=1 process_state_check=1 production_early_guard=1 staged_export=1 highlight_spool=1 highlight_archive=1 staged_worker=1 staged_worker_auto=1 idle_only=1", flush=True)
+                print("PRODUCTION: v60.7.5a PILOT recording_limit_min=30 worker_timeout_s=2700 workers=1 sequential_cycles=1 dashboard_recovery=1 low_memory_profile=1 job_diagnostics=1 shared_production_slot=1 maintenance=1 process_state_check=1 production_early_guard=1 staged_export=1 highlight_spool=1 highlight_archive=1 staged_worker=1 staged_worker_auto=1 idle_only=1 capacity_probe=1 parallel_enabled=0", flush=True)
 
         recovery_pending = bool(args.persistent_history and args.execute and active)
         recovery_uncertain = False
@@ -317,6 +317,8 @@ def main():
         archive_thread = None
         diagnostics = Diagnostics(args.db) if args.persistent_history and args.execute else None
         maintenance = Maintenance(args.db, enabled=bool(args.persistent_history and args.execute))
+        from capture_capacity import Probe as CapacityProbe
+        capacity = CapacityProbe() if maintenance.enabled else None
         try:
             while True:
                 current=time.monotonic()
@@ -436,6 +438,18 @@ def main():
                     from highlight_archive import snapshot as highlight_snapshot
                     result['highlights']=highlight_snapshot(args.db)
                 maintenance.after(db,supervisor,bool(archive_thread and archive_thread.is_alive()),result,diagnostics,recovery_pending)
+                if capacity is not None:
+                    try:
+                        result['capture_capacity'] = capacity.tick(db,args.db,supervisor,diagnostics,maintenance,
+                            recovery_pending,bool(archive_thread and archive_thread.is_alive()))
+                    except Exception as exc:
+                        capacity.reset()
+                        from capture_capacity import cache_path as capacity_cache
+                        try:
+                            capacity_cache(args.db).unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        log.warning('Capacity probe unavailable: %s',type(exc).__name__)
                 reason = recovery_reason if recovery_pending or not maintenance.blocked else ('maintenance_ready' if maintenance.ready else 'maintenance_draining')
                 write_state(args.db,'running',
                     'blocked' if recovery_pending or maintenance.blocked or (args.execute and not supervisor.execute) else ('enabled' if supervisor.execute and control_enabled(db) else 'disabled'),

@@ -167,6 +167,8 @@ def handler(db, password, production=False, monitoring=None, launched_at=None):
                 page = page.replace(b'<div class="grid">', maintenance_form(db,state,recovery_csrf)+b'<div class="grid">',1)
                 from highlight_archive import form as highlight_form
                 page = page.replace(b'<div class="grid">', highlight_form(db)+b'<div class="grid">',1)
+                from capture_capacity import form as capacity_form
+                page = page.replace(b'<div class="grid">', capacity_form(db,state)+b'<div class="grid">',1)
                 form = recovery_form(db, state, recovery_csrf)
                 if not form and state.get('unresolved'):
                     reason=state.get('reason')
