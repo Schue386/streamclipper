@@ -92,30 +92,104 @@ def local_blockers(db, active, groups, archive_busy, result, diagnostics, recove
     return reasons
 
 
+
+def _proc_stat(path):
+    # comm can contain spaces, closing parentheses, or non-UTF8 bytes.
+    raw=path.read_bytes()
+    prefix, fields=raw.rsplit(b')',1)
+    if b'(' not in prefix:
+        raise ValueError('Invalid proc stat')
+    fields=fields.split()
+    if len(fields)<4 or len(fields[0])!=1:
+        raise ValueError('Invalid proc stat')
+    return fields[0],int(fields[2]),int(fields[3])  # state, pgrp, session
+
+
+def _scan_groups(ids, root):
+    counts={pid:[0,0] for pid in ids}  # live, dead
+    uncertain=False
+    try:
+        _proc_stat(root/'self'/'stat')  # refuse to trust an inaccessible procfs
+        entries=list(root.iterdir())
+    except (OSError,ValueError):
+        return counts,True
+    for entry in entries:
+        if not entry.name.isascii() or not entry.name.isdigit():
+            continue
+        try:
+            state,group,session=_proc_stat(entry/'stat')
+        except (FileNotFoundError,ProcessLookupError):
+            continue  # process disappeared during enumeration
+        except (OSError,ValueError,IndexError):
+            uncertain=True
+            continue
+        # All production workers are launched with start_new_session=True.
+        # Include children that changed process group within that session.
+        for pid in ids.intersection((group,session)):
+            counts[pid][1 if state in (b'Z',b'X',b'x') else 0]+=1
+    return counts,uncertain
+
+
+def group_statuses(ids, root=None, probe=None):
+    """Two procfs observations; never signal or dismiss live/unknown groups."""
+    ids=set(ids)
+    if not ids: return {}
+    root=Path('/proc') if root is None else Path(root)
+    if probe is None: probe=getattr(os,'killpg',None)
+    a,bad_a=_scan_groups(ids,root)
+    b,bad_b=_scan_groups(ids,root)
+    result={}
+    for pid in ids:
+        if a[pid][0] or b[pid][0]:
+            result[pid]='live'
+            continue
+        if bad_a or bad_b or probe is None:
+            result[pid]='unknown'
+            continue
+        try:
+            probe(pid,0)
+        except ProcessLookupError:
+            # No original group remains; a session member still counts above.
+            result[pid]='gone'
+        except (OSError,ValueError,AttributeError):
+            result[pid]='unknown'
+        else:
+            # A positive killpg(0) alone cannot distinguish zombies from live tasks.
+            result[pid]='zombie_only' if a[pid][1] and b[pid][1] else 'unknown'
+    return result
+
+
 class Maintenance:
     def __init__(self,db_path, enabled=True):
         self.db_path=db_path; self.enabled=enabled; self.paused=None if enabled else False
         self.ready=False; self.blocked=enabled; self.error=None; self.groups=set(); self.imports_failed=False
         self.last_remote_try=0.; self.next_ready_try=0.
+        self.orphan_groups=set(); self.group_checks={}; self.zombie_groups_cleared=0
         if enabled:
             # Never reuse a previous process's ready indicator.
             self.publish(['Wartungszustand wird geladen'])
 
     def publish(self,reasons):
-        try: write_file(path(self.db_path,'state'),dict(at=time.time(),paused=self.paused,ready=self.ready,blocked=self.blocked,reasons=reasons,error=self.error))
+        try: write_file(path(self.db_path,'state'),dict(at=time.time(),paused=self.paused,ready=self.ready,blocked=self.blocked,reasons=reasons,error=self.error,live_groups=sum(v=='live' for v in self.group_checks.values()),unknown_groups=sum(v=='unknown' for v in self.group_checks.values()),zombie_groups_cleared=self.zombie_groups_cleared))
         except OSError: pass
 
     def remember(self, supervisor):
-        for proc,_ in supervisor.active.values():
-            if isinstance(getattr(proc,'pid',None),int) and proc.pid>1:
-                self.groups.add(proc.pid)
-        remaining=set()
-        for pid in self.groups:
-            try: os.killpg(pid,0)
-            except ProcessLookupError: continue
-            except PermissionError: pass
-            remaining.add(pid)
-        self.groups=remaining
+        active={proc.pid for proc,_ in supervisor.active.values()
+                if isinstance(getattr(proc,'pid',None),int) and proc.pid>1}
+        self.groups.update(active)
+        inactive=self.groups-active
+        inspected=group_statuses(inactive)
+        cleared={pid for pid,status in inspected.items() if status in ('gone','zombie_only')}
+        zombies=sum(status=='zombie_only' for status in inspected.values())
+        if zombies:
+            self.zombie_groups_cleared+=zombies
+            print('MAINTENANCE: NONRUNNING ZOMBIE GROUPS',zombies,flush=True)
+        self.groups.difference_update(cleared)
+        self.orphan_groups=self.groups-active
+        self.group_checks={pid:status for pid,status in inspected.items() if pid not in cleared}
+        # Never launch a fresh worker while a previous session is still live or unknown.
+        if self.orphan_groups:
+            supervisor.maintenance_blocked=True
 
     def before(self,supervisor,recovery):
         if not self.enabled: return
@@ -149,19 +223,21 @@ class Maintenance:
                     self.ready=False
                     # An uncertain write must never cause a new launch.
                     self.blocked=True
-        self.blocked=bool(self.paused is not False or self.error or path(self.db_path,'request').exists())
+        self.blocked=bool(self.paused is not False or self.error or path(self.db_path,'request').exists() or self.orphan_groups)
         supervisor.maintenance_blocked=self.blocked
 
     def after(self,db,supervisor,archive_busy,result,diagnostics,recovery):
         if not self.enabled: return
         self.remember(supervisor)
+        if self.orphan_groups: self.blocked=True
         imports=result.get('supervisor',{}).get('imports',[])
         if isinstance(imports,list) and any(x.get('errors',0) or x.get('reason')=='file limit exceeded' for x in imports if isinstance(x,dict)):
             self.imports_failed=True
         reasons=[]
         if self.blocked:
             if self.paused is not True or self.error or path(self.db_path,'request').exists():
-                reasons.append('Wartungszustand noch nicht bestätigt')
+                if self.paused is not False or self.error or path(self.db_path,'request').exists():
+                    reasons.append('Wartungszustand noch nicht bestätigt')
             else:
                 try: reasons=local_blockers(db,supervisor.active,self.groups,archive_busy,result,diagnostics,recovery,self.imports_failed)
                 except (sqlite3.Error,ValueError,TypeError): reasons=['Sicherheitsprüfung nicht verfügbar']
@@ -171,6 +247,10 @@ class Maintenance:
                         try: self.ready=scalar(remote([(READY,(time.time(),))])[0])
                         except Exception: self.ready=False
                     if not self.ready: reasons.append('Cloud-Freigabe noch nicht bestätigt')
+            if self.orphan_groups:
+                live=sum(v=='live' for v in self.group_checks.values())
+                unknown=sum(v=='unknown' for v in self.group_checks.values())
+                reasons.append(f'Alte Prozessgruppen: {live} aktiv, {unknown} nicht sicher prüfbar')
             if reasons: self.ready=False
         else: self.ready=False
         self.publish(reasons)
@@ -195,10 +275,15 @@ def form(db,monitor,csrf):
     if s.get('pending'): title='Wartungsanforderung wird verarbeitet'
     elif s.get('ready'): title='Wartungsbereit – Deployment möglich'
     elif s.get('paused') is True: title='Wartung vorbereitet – Abschluss läuft'
-    elif s.get('paused') is False and not s.get('blocked'): title='Normalbetrieb'
+    elif monitor.get('unresolved'): title='Auftragswiederherstellung erforderlich – Wartung gesperrt'
+    elif s.get('paused') is False and not s.get('blocked') and monitor.get('recording')=='enabled': title='Normalbetrieb'
     else: title='Wartungszustand wird geprüft'
     out='<section style="margin-bottom:12px"><h2>Systemwartung</h2><p><strong>'+escape(title)+'</strong></p>'
     for reason in s.get('reasons',[]): out+='<p class="note">'+escape(str(reason))+'</p>'
+    if s.get('zombie_groups_cleared'):
+        out+='<p class="note">Beendete Zombie-Gruppen erkannt: '+escape(str(s['zombie_groups_cleared']))+'</p>'
+    if monitor.get('unresolved'):
+        out+='<p class="note">Wartungssteuerung erst nach sicherer Auftragswiederherstellung verfügbar.</p>'
     if s.get('ready'): out+='<p>Neue Aufnahmen gesperrt. Vor dem Deployment diesen Status prüfen. Nach dem Update den Betrieb erst freigeben, wenn die alte Instanz beendet ist.</p>'
     if not s.get('pending') and s.get('paused') is not None and not monitor.get('unresolved') and monitor.get('phase')=='running':
         action='resume' if s['paused'] else 'pause'

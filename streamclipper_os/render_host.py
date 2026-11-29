@@ -115,7 +115,16 @@ def handler(db, password, production=False, monitoring=None, launched_at=None):
             modes = {'enabled':'freigegeben','blocked':'gesperrt','disabled':'deaktiviert'}
             message = 'Überwachung: '+labels.get(state['phase'],'unbekannt')+' | Aufnahme: '+modes.get(state['recording'],'unbekannt')
             if state.get('reason'):
-                message += ' | '+str(state['reason'])
+                reason_labels={
+                    'remote_state_changed_restart_required':'Turso-Auftragsstand geändert – kontrollierter Neustart erforderlich',
+                    'previous_worker_stop_not_confirmed':'Ende der vorherigen Aufnahme noch nicht bestätigt',
+                    'previous_worker_heartbeat_too_recent':'Sicherheitssperre nach letztem Worker-Signal (120 Sek.)',
+                    'maintenance_draining':'Wartung vorbereitet – neue Aufnahmen gesperrt',
+                    'maintenance_ready':'Wartungsbereit – neue Aufnahmen gesperrt',
+                    'recovered_queued':'Auftragswiederherstellung erfolgreich',
+                    'recovered_failed':'Alter Auftrag beendet, keine Wiederaufnahme',
+                }
+                message += ' | '+reason_labels.get(state['reason'],str(state['reason']))
             if state.get('unresolved'):
                 message += ' | Alte Aufträge: '+', '.join('#'+str(x['job_id'])+' '+x['channel']+' (Bestätigung: '+x['key']+')' for x in state['unresolved'])
             try:
@@ -143,11 +152,26 @@ def handler(db, password, production=False, monitoring=None, launched_at=None):
             message += ' | ' + display(db)
             if production:
                 message += ' | RAM-Sparprofil: Audio-Hoehepunkte ohne Live-ASR'
+            if state.get('phase')!='running' or state.get('recording')!='enabled':
+                data['autopilot_enabled']=False  # presentation only; do not mutate control
             page=render(data, message).replace(b'Lokales Dashboard \xc2\xb7 keine Cloud-Verbindung',b'Render Cloud - fluechtiger Speicher').replace(b'<form method="post" action="/control"',b'<form hidden method="post" action="/control"')
+            if state.get('recording')=='blocked':
+                page=page.replace(b'<strong class="off">Gestoppt</strong>',b'<strong class="off">Aufnahmestart gesperrt</strong>',1)
             page=page.replace(b'</body>',b'<p><a href="/pilot">Pilot-Ergebnis</a> | <a href="/clip.mp4">Clip herunterladen</a> | <a href="/resources">Ressourcen</a></p><form method="post" action="/pilot"><button>75-Sekunden-Test starten</button></form></body>')
             if production:
+                failures=[j for j in (data.get('recording_diagnostics') or {}).get('current',[]) if j.get('status')=='failed']
+                if failures:
+                    latest_failure=max(failures,key=lambda j:j.get('finished_at') or j.get('heartbeat_at') or '')
+                    hint='<section><h2>Letzter fehlgeschlagener Auftrag</h2><p>#'+escape(str(latest_failure['id']))+' – '+escape(str(latest_failure['channel']))+'</p><p>'+escape(str(latest_failure.get('error') or 'Keine Fehlerdetails'))+' | Exit-Code: '+escape(str(latest_failure.get('exit_code') if latest_failure.get('exit_code') is not None else '–'))+'</p></section>'
+                    page=page.replace(b'<div class="grid">',hint.encode('utf-8')+b'<div class="grid">',1)
                 page = page.replace(b'<div class="grid">', maintenance_form(db,state,recovery_csrf)+b'<div class="grid">',1)
                 form = recovery_form(db, state, recovery_csrf)
+                if not form and state.get('unresolved'):
+                    reason=state.get('reason')
+                    hint = ('Turso-Auftragsstand hat sich geändert. Kontrollierter Neustart erforderlich.'
+                            if reason=='remote_state_changed_restart_required' else
+                            'Die Freigabe ist derzeit gesperrt. Prüfe den Status oben. Ein abgelaufenes Worker-Signal allein reicht nicht aus.')
+                    form=('<section><h2>Auftragswiederherstellung</h2><p class="note">'+escape(hint)+'</p></section>').encode('utf-8')
                 if form:
                     page = page.replace(b'<div class="grid">', form+b'<div class="grid">', 1)
             return self.respond(200,page)

@@ -332,6 +332,7 @@ class Supervisor:
             and not memory_blocked
             and not self.archive_busy
             and not self.maintenance_blocked
+            and not (self.persistent_jobs and (completed or stopped))
             and rights_ok
         ):
             while len(self.active)<self.max_workers:
