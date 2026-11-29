@@ -14,6 +14,7 @@ from streamclipper.live.notify import send_clip_alert
 from streamclipper.story import suggest_hook
 from streamclipper.util import SkipClip, ToolError, fwd, render_budget_available, render_low_memory_worker
 from streamclipper.live.production import ProductionSlot
+from streamclipper.live.render_guard import Guard, production_scope, publish_render
 
 
 class Worker:
@@ -58,6 +59,8 @@ class Worker:
         self.production_waiting = 0
         self.production_active = 0
         self.production_deferred = 0
+        # Atomic snapshot: accumulated stops, unavailable samples, peak, active guard.
+        self.production_guard_state = (0, 0, 0, None)
         self._win_refs = {}  # window file -> jobs queued on it (a replaced moment can share the file name)
 
     def submit(self, moment, window: Path, t0: float, t1: float, payoff_wall: float):
@@ -88,7 +91,15 @@ class Worker:
                             return None
                         self.production_active = 1
                         print("PRODUCTION: SHARED SLOT ACQUIRED", flush=True)
-                        return self._job(moment, window, t0, t1, payoff_wall)
+                        guard = Guard()
+                        stops, unavailable, peak, _ = self.production_guard_state
+                        self.production_guard_state = (stops, unavailable, peak, guard)
+                        try:
+                            with production_scope(guard):
+                                return self._job(moment, window, t0, t1, payoff_wall)
+                        finally:
+                            self.production_guard_state = (stops + guard.stopped,
+                                unavailable + guard.unavailable, max(peak, guard.peak), None)
                 finally:
                     self.production_waiting = 0
                     self.production_active = 0
@@ -209,7 +220,10 @@ class Worker:
             ok = None
             mp4 = self.out / f"{plan['name']}.mp4"
             if self.render:
-                ok = self.render_fn(plan, mp4)
+                if render_low_memory_worker():
+                    ok = publish_render(self.render_fn, plan, mp4)
+                else:
+                    ok = self.render_fn(plan, mp4)
             self._last_ok = ok is True or not self.render
         except SkipClip as e:
             self.failed += 1

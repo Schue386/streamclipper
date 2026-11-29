@@ -20,6 +20,17 @@ from streamclipper.options import OPT_CHOICES, pace_min_pause, resolve_options
 from streamclipper.state import write_json_atomic
 from streamclipper.util import ToolError, fwd, isolate_children, require_tool
 
+
+def production_counters(worker):
+    # The render thread updates its guard independently of the capture loop.
+    # Snapshot simple counters, not a claim of exact instantaneous RAM usage.
+    stops, unavailable, peak, guard = getattr(worker, "production_guard_state", (0, 0, 0, None))
+    return {
+        "production_ram_stops": stops + (guard.stopped if guard else 0),
+        "production_metrics_unavailable": unavailable + (guard.unavailable if guard else 0),
+        "production_working_peak_bytes": max(peak, guard.peak if guard else 0),
+    }
+
 WINDOW_PAD_S = 1.5
 POLL_S = 1.0
 
@@ -76,6 +87,7 @@ class LiveRun:
                 "production_waiting": getattr(self.worker, "production_waiting", 0),
                 "production_active": getattr(self.worker, "production_active", 0),
                 "production_deferred": getattr(self.worker, "production_deferred", 0),
+                **production_counters(self.worker),
                 "last_segment_at": self.ring.last_wall(),
                 "last_analysis_at": self.last_analysis_at,
             }
@@ -194,6 +206,7 @@ class LiveRun:
             "latency_median_s": round(statistics.median(lat), 1) if lat else None,
             "latency_max_s": max(lat) if lat else None,
             "gate_pass": sum(1 for x in self.worker.extra if x["gate"]),
+            **production_counters(self.worker),
         }
         write_json_atomic(self.out / "live_summary.json", summary)
         self.write_progress("finished", force=True)

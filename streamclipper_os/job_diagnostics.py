@@ -12,7 +12,8 @@ from zoneinfo import ZoneInfo
 FIELDS = ('buffered_s','analyzed_s','segments','analyzed_segments','judged_moments',
           'selected_moments','clips','failed_or_skipped','gate_pass','reconnects',
           'last_segment_at','last_analysis_at','working_sample_peak_bytes',
-          'production_waiting','production_active','production_deferred')
+          'production_waiting','production_active','production_deferred',
+          'production_ram_stops','production_metrics_unavailable','production_working_peak_bytes')
 PHASES = {'starting','recording','stopping','finishing','finished'}
 CURRENT_SQL = '''SELECT j.id,j.channel,j.status,j.attempts,j.started_at,j.finished_at,
     j.error_message,j.output_dir,w.heartbeat_at,w.deadline_at,w.ended_at,w.exit_code
@@ -248,6 +249,10 @@ def render_diagnostics(data,now=None):
             ('Arbeitssatz-Peak (Instanz, Stichprobe im Zyklus)',f'{ram/1048576:.1f} MiB' if ram is not None else '–'),
             ('Render-Freigabe wartet',p.get('production_waiting')),('Render-Freigabe aktiv',p.get('production_active')),
             ('Render-Freigabe nicht erhalten (lokales Fenster)',p.get('production_deferred')),
+            ('Produktions-RAM-Schutz (frühe Stopps)',p.get('production_ram_stops')),
+            ('Produktionsmessung nicht verfügbar',p.get('production_metrics_unavailable')),
+            ('Arbeitssatz während Produktion (Stichproben-Peak)',
+             f"{p['production_working_peak_bytes']/1024**2:.1f} MiB" if p.get('production_working_peak_bytes') else None),
             ('Wiederanlauf-Hinweis' if st in ('running','queued') and j.get('error')=='Previous recording interrupted; stop confirmed' else 'Fehler',j.get('error')),('Exit-Code',j.get('exit_code'))]
         content=''.join(line(a,b) for a,b in fields)
         heading=escape(f"#{j['id']} – {j['channel']} · {unconfirmed if st=='running' and unconfirmed else label(st)}",quote=True)

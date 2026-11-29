@@ -130,7 +130,21 @@ def run_cmd(
     if not binary:
         kw.update(text=True, encoding="utf-8", errors="replace")
     try:
-        res = subprocess.run(cmd, **kw)
+        # The production thread has its own early guard. Capture and analysis
+        # threads are unaffected; global group/rights protection stays in force.
+        if render_low_memory_worker() and Path(cmd[0]).name in ('ffmpeg', 'ffprobe'):
+            from streamclipper.live.render_guard import current_guard, guarded_run, tune_encoder, ProductionMemoryError
+            guard = current_guard()
+            if guard is not None:
+                try:
+                    res = guarded_run(tune_encoder(cmd), kw, guard)
+                except ProductionMemoryError as exc:
+                    print(f"PRODUCTION: EARLY RAM STOP ({Path(cmd[0]).name}): {exc}", flush=True)
+                    raise ToolError(str(exc)) from exc
+            else:
+                res = subprocess.run(cmd, **kw)
+        else:
+            res = subprocess.run(cmd, **kw)
     except FileNotFoundError:
         tool = Path(cmd[0]).stem
         raise ToolError(
