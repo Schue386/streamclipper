@@ -64,6 +64,20 @@ def run_archive_cycle(db_path):
         with closing(connect(db_path)) as db:
             result = archive_next(db)
 
+        # Share the existing idle archive thread: never add another transfer beside capture.
+        from highlight_archive import archive_one, refresh
+        highlight_status = 'unknown'
+        try:
+            if result.get('status') == 'idle':
+                highlight_status = archive_one(db_path)
+        except Exception as exc:
+            highlight_status = 'error'
+            print('HIGHLIGHT: ARCHIVE FAILED', type(exc).__name__, flush=True)
+        try:
+            refresh(db_path, highlight_status)
+        except Exception as exc:
+            print('HIGHLIGHT: STATUS UNAVAILABLE', type(exc).__name__, flush=True)
+        print('HIGHLIGHT: ARCHIVE', highlight_status, flush=True)
         print(
             "ARCHIVE:", json.dumps(result),
             flush=True
@@ -270,7 +284,7 @@ def main():
                 else:
                     set_enabled(db, True)
                     print("PRODUCTION: ENABLED", flush=True)
-                print("PRODUCTION: v60.7.3 PILOT recording_limit_min=30 worker_timeout_s=2700 workers=1 sequential_cycles=1 dashboard_recovery=1 low_memory_profile=1 job_diagnostics=1 shared_production_slot=1 maintenance=1 process_state_check=1 production_early_guard=1 staged_export=1", flush=True)
+                print("PRODUCTION: v60.7.4a PILOT recording_limit_min=30 worker_timeout_s=2700 workers=1 sequential_cycles=1 dashboard_recovery=1 low_memory_profile=1 job_diagnostics=1 shared_production_slot=1 maintenance=1 process_state_check=1 production_early_guard=1 staged_export=1 highlight_spool=1 highlight_archive=1", flush=True)
 
         recovery_pending = bool(args.persistent_history and args.execute and active)
         recovery_uncertain = False
@@ -397,6 +411,9 @@ def main():
                         )
                         archive_thread.start()
 
+                if maintenance.enabled:
+                    from highlight_archive import snapshot as highlight_snapshot
+                    result['highlights']=highlight_snapshot(args.db)
                 maintenance.after(db,supervisor,bool(archive_thread and archive_thread.is_alive()),result,diagnostics,recovery_pending)
                 reason = recovery_reason if recovery_pending or not maintenance.blocked else ('maintenance_ready' if maintenance.ready else 'maintenance_draining')
                 write_state(args.db,'running',

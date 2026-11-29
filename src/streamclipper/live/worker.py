@@ -15,6 +15,7 @@ from streamclipper.story import suggest_hook
 from streamclipper.util import SkipClip, ToolError, fwd, render_budget_available, render_low_memory_worker
 from streamclipper.live.production import ProductionSlot
 from streamclipper.live.render_guard import Guard, production_scope, publish_render
+from streamclipper.live import highlight_queue
 
 
 class Worker:
@@ -73,11 +74,23 @@ class Worker:
 
     def _job_and_cleanup(self, moment, window: Path, t0: float, t1: float, payoff_wall: float):
         self._last_plan, self._last_ok = None, False
+        saved_window = None
+        spool_error = False
+        spool = self.doc_info.get("highlight_spool")
+        identity = self.doc_info.get("highlight_identity")
         try:
             # Shared production admission across capture processes on this instance.
             # Keep rendering in the owning process group so the existing RAM and rights
             # stop mechanisms still apply to every subprocess.
             if render_low_memory_worker():
+                # Preserve a bounded, independently owned source window before expensive work.
+                if spool and identity and self.render and not moment.cancelled:
+                    try:
+                        saved_window = highlight_queue.enqueue(spool, identity, moment.clip, window, t0, t1, self.opts)
+                        print("HIGHLIGHT: LOCAL WINDOW SAVED", saved_window.name, flush=True)
+                    except (OSError, ValueError, TypeError, KeyError) as exc:
+                        spool_error = True
+                        print("HIGHLIGHT: LOCAL SAVE FAILED", type(exc).__name__, flush=True)
                 self.production_waiting = 1
                 try:
                     with ProductionSlot().acquire(moment.clip.get("score", 0), lambda: moment.cancelled) as granted:
@@ -117,6 +130,19 @@ class Worker:
                     return None
             return self._job(moment, window, t0, t1, payoff_wall)
         finally:
+            # Keep failures for idle archival. Successful or cancelled moments need no backlog copy.
+            if saved_window is not None and (self._last_ok or moment.cancelled):
+                try:
+                    highlight_queue.discard(saved_window)
+                except (OSError, ValueError, KeyError, TypeError):
+                    print("HIGHLIGHT: LOCAL CLEANUP DEFERRED", flush=True)
+            if spool_error and not (self._last_ok or moment.cancelled):
+                try:
+                    root = Path(spool); root.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    # No sensitive media paths or credentials in the dashboard marker.
+                    (root / f".error-{identity['job_id']}-{identity['attempt']}").touch()
+                except OSError:
+                    print("HIGHLIGHT: ERROR MARKER UNAVAILABLE", flush=True)
             self._release_window(window, self._last_plan, self._last_ok or moment.cancelled)
 
     def _release_window(self, window: Path, plan: dict, drop: bool):

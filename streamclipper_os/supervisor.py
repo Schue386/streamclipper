@@ -443,6 +443,14 @@ class Supervisor:
                                 "/opt/whisper-tiny"
                             ])
 
+                        if self.persistent_jobs and cloud_profile():
+                            from highlight_archive import spool_root
+                            db_path=self.db.execute("PRAGMA database_list").fetchone()[2]
+                            if not db_path:
+                                raise OSError("Persistent highlight spool requires a database path")
+                            attempt=self.db.execute("SELECT attempts FROM clip_jobs WHERE id=?",(job_id,)).fetchone()[0]
+                            identity=dict(job_id=job_id,attempt=attempt,channel=plan['channel'],stream_id=str(plan['stream_id']))
+                            command.extend(["--highlight-spool",str(spool_root(db_path)),"--highlight-identity",json.dumps(identity)])
                         proc=self.spawn(
                             command,
                             stdout=log,

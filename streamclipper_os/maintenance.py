@@ -89,6 +89,12 @@ def local_blockers(db, active, groups, archive_busy, result, diagnostics, recove
     count=db.execute(UNARCHIVED).fetchone()[0]
     if count: reasons.append(f'{count} qualitätsgeprüfte Clips ohne bestätigtes Archiv')
     if imports_failed: reasons.append('Clip-Import meldete Fehler; lokale Dateien prüfen')
+    h=result.get('highlights')
+    if h is not None:
+        if h.get('local_pending') is None or h.get('incomplete') is None or h.get('spool_errors') is None:
+            reasons.append('Highlight-Sicherung nicht prüfbar')
+        elif h['local_pending'] or h['incomplete'] or h['spool_errors']:
+            reasons.append(f"Highlight-Sicherung offen: {h['local_pending']} lokal, {h['incomplete']} unvollständig, {h['spool_errors']} Spoolfehler")
     return reasons
 
 

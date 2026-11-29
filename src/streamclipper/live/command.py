@@ -291,6 +291,11 @@ def cmd_live(args):
         "duration": lambda: ring.end,
         "t_start": t_start,
     }
+    if getattr(args, "highlight_spool", None) and getattr(args, "highlight_identity", None):
+        from streamclipper.live.highlight_queue import validate_identity
+        identity = json.loads(args.highlight_identity)
+        validate_identity(identity)
+        doc_info.update(highlight_spool=args.highlight_spool, highlight_identity=identity)
     worker = Worker(
         out,
         opts,
@@ -328,6 +333,8 @@ def cmd_live(args):
 def add_live_parser(sub, add_layout_flags, add_draft_flags, llm_providers, default_min_score):
     lv = sub.add_parser("live", help="Clip a live Twitch, YouTube or Kick stream while it is still running")
     lv.add_argument("--long-clips", action="store_true", help="Target 61–90 second clips; final duration may vary")
+    lv.add_argument("--highlight-spool", help=__import__('argparse').SUPPRESS)
+    lv.add_argument("--highlight-identity", help=__import__('argparse').SUPPRESS)
     lv.add_argument("--url", required=True, help="Live stream link (Twitch, YouTube Live, Kick), .m3u8, or a file")
     lv.add_argument("--out", required=True, help="Output folder (clips, clips.json/csv, index.html, buffer)")
     lv.add_argument("--buffer-min", type=float, default=15.0, help="Minutes of stream kept on disk (default 15)")

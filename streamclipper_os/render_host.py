@@ -165,6 +165,8 @@ def handler(db, password, production=False, monitoring=None, launched_at=None):
                     hint='<section><h2>Letzter fehlgeschlagener Auftrag</h2><p>#'+escape(str(latest_failure['id']))+' – '+escape(str(latest_failure['channel']))+'</p><p>'+escape(str(latest_failure.get('error') or 'Keine Fehlerdetails'))+' | Exit-Code: '+escape(str(latest_failure.get('exit_code') if latest_failure.get('exit_code') is not None else '–'))+'</p></section>'
                     page=page.replace(b'<div class="grid">',hint.encode('utf-8')+b'<div class="grid">',1)
                 page = page.replace(b'<div class="grid">', maintenance_form(db,state,recovery_csrf)+b'<div class="grid">',1)
+                from highlight_archive import form as highlight_form
+                page = page.replace(b'<div class="grid">', highlight_form(db)+b'<div class="grid">',1)
                 form = recovery_form(db, state, recovery_csrf)
                 if not form and state.get('unresolved'):
                     reason=state.get('reason')
