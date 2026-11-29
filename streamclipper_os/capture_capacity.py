@@ -146,7 +146,7 @@ def form(db_path,state):
     observed=d.get('observed_s'); span=f'{int(observed)} / 300 Sek.' if number(observed) else '–'
     return ('<section><h2>Parallelaufnahme – Kapazitätsprüfung</h2>'
             '<p><b>'+escape(LABELS.get(reason,LABELS['unavailable']))+'</b></p>'
-            '<p>Produktives Limit: 1 Aufnahme. Zweite Aufnahme noch nicht freigegeben.</p>'
+            '<p>Produktives Limit: 1 Aufnahme. Mehrfachreservierung vorbereitet; zweite Aufnahme noch nicht freigegeben.</p>'
             '<p>Messfenster: '+span+' | Zusatzreserve (Schätzung): 180 MiB</p>'
             '<p>RAM-Spitze im Messfenster: '+mb('raw_peak_bytes')+' | Arbeitssatz-Spitze: '+mb('working_peak_bytes')+'</p>'
             '<p>CPU-Stichprobenmittel (Anteil am Limit): '+percent('cpu_mean_percent')+' | Momentan: '+percent('cpu_percent')+'</p>'
