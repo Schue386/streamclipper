@@ -20,6 +20,7 @@ UNARCHIVED = """SELECT COUNT(*) FROM clips c JOIN clip_review r ON r.clip_id=c.c
  AND (m.clip_id IS NULL OR m.sha256 IS NOT r.file_sha256 OR m.file_size IS NOT r.file_size)"""
 READY = """UPDATE maintenance_v1 SET ready_at=? WHERE id=1 AND paused=1
  AND NOT EXISTS(SELECT 1 FROM clip_jobs WHERE status='running')
+ AND NOT EXISTS(SELECT 1 FROM highlight_attempts_v1 WHERE state='running')
  AND (""" + UNARCHIVED + """)=0 RETURNING paused"""
 
 
@@ -91,6 +92,10 @@ def local_blockers(db, active, groups, archive_busy, result, diagnostics, recove
     if imports_failed: reasons.append('Clip-Import meldete Fehler; lokale Dateien prüfen')
     h=result.get('highlights')
     if h is not None:
+        if h.get('remote_running') is None or h.get('remote_running'):
+            reasons.append('Produktionsreservierung aktiv oder nicht prüfbar')
+        if h.get('production_status') in ('error','claim_or_commit_uncertain'):
+            reasons.append('Produktions-/Katalogabgleich nicht bestätigt')
         if h.get('local_pending') is None or h.get('incomplete') is None or h.get('spool_errors') is None:
             reasons.append('Highlight-Sicherung nicht prüfbar')
         elif h['local_pending'] or h['incomplete'] or h['spool_errors']:

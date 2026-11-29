@@ -74,7 +74,7 @@ def archive_one(db_path, execute=None, storage=None, decode=None, clock=None):
     return 'permission_blocked'
 
 
-def refresh(db_path, archive_status='unknown', execute=None, decode=None):
+def refresh(db_path, archive_status='unknown', execute=None, decode=None, production_status='idle'):
     import time
     if execute is None:
         from turso_store import execute
@@ -82,7 +82,11 @@ def refresh(db_path, archive_status='unknown', execute=None, decode=None):
     execute([(SCHEMA,())])
     rows=decode(execute([("SELECT COUNT(*) FROM highlight_queue_v1 WHERE status='pending'",())])[0])
     if len(rows)!=1 or type(rows[0][0]) is not int: raise ValueError('Invalid remote count')
-    data={'at':time.time(),'remote_pending':rows[0][0],'archive_status':archive_status}
+    counts=decode(execute([("SELECT state,COUNT(*) FROM highlight_attempts_v1 GROUP BY state",())])[0])
+    states=dict(counts)
+    data={'at':time.time(),'remote_pending':rows[0][0],'archive_status':archive_status,
+          'production_status':production_status,'remote_running':states.get('running',0),
+          'remote_retry':states.get('retry',0),'remote_failed':states.get('failed',0),'remote_done':states.get('done',0)}
     target=state_path(db_path); tmp=target.with_suffix('.tmp')
     tmp.write_text(json.dumps(data),encoding='utf-8'); tmp.replace(target)
     return data
@@ -102,6 +106,8 @@ def snapshot(db_path):
         s=json.loads(state_path(db_path).read_text(encoding='utf-8'))
         if 0<=time.time()-s['at']<=300:
             data.update(remote_pending=s['remote_pending'],archive_status=s['archive_status'])
+            for k in ('production_status','remote_running','remote_retry','remote_failed','remote_done'):
+                data[k]=s.get(k)
     except (OSError,ValueError,TypeError,KeyError): pass
     return data
 
@@ -111,4 +117,7 @@ def form(db_path):
     s=snapshot(db_path)
     count=lambda k: 'nicht verfügbar' if s.get(k) is None else str(s[k])
     labels={'archived':'Sicherung bestätigt','idle':'Keine lokale Sicherung offen','permission_blocked':'Berechtigung fehlt','error':'Sicherung fehlgeschlagen','unknown':'Noch keine aktuelle Rückmeldung'}
-    return ('<section><h2>Highlight-Warteschlange</h2><p>Lokal offen: '+escape(count('local_pending'))+' | In MEGA/Turso gesichert, Produktion offen: '+escape(count('remote_pending'))+'</p><p>Unvollständige Sicherungen: '+escape(count('incomplete'))+' | Spoolfehler: '+escape(count('spool_errors'))+'</p><p>'+escape(labels.get(s['archive_status'],'Keine aktuelle Rückmeldung'))+'</p><p class="note">Gesicherte Rohfenster sind keine fertigen Clips. Separater Produktionsworker vorbereitet. Automatische Nachproduktion bleibt bis zur sicheren Ergebnisübernahme gesperrt.</p></section>').encode('utf-8')
+    production = '<p>Produktionsreserviert: '+escape(count('remote_running'))+' | Wiederholung: '+escape(count('remote_retry'))+' | Endgültig fehlgeschlagen: '+escape(count('remote_failed'))+' | Archiviert und fertig: '+escape(count('remote_done'))+'</p>'
+    production_labels={'idle':'Keine Nachproduktion gestartet','running':'Produktionsauftrag reserviert','completed':'Clip dauerhaft gespeichert','retry':'Wiederholung geplant','failed':'Versuchslimit erreicht','memory_wait':'RAM-Freigabe fehlt','idle_or_reserved':'Kein freier Produktionsauftrag','claim_or_commit_uncertain':'Reservierung/Ergebnis unklar – Sicherheitsblockade','error':'Produktions-/Katalogprüfung fehlgeschlagen'}
+    production += '<p>Produktionsstatus: '+escape(production_labels.get(s.get('production_status'),'nicht verfügbar'))+'</p>'
+    return ('<section><h2>Highlight-Warteschlange</h2>'+production+'<p>Lokal offen: '+escape(count('local_pending'))+' | In MEGA/Turso gesichert, Produktion offen: '+escape(count('remote_pending'))+'</p><p>Unvollständige Sicherungen: '+escape(count('incomplete'))+' | Spoolfehler: '+escape(count('spool_errors'))+'</p><p>'+escape(labels.get(s['archive_status'],'Keine aktuelle Rückmeldung'))+'</p><p class="note">Gesicherte Rohfenster sind keine fertigen Clips. Nachproduktion nur ohne aktive oder wartende Aufnahme. Reservierungen nach unklarem Abbruch bleiben gesperrt.</p></section>').encode('utf-8')

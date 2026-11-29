@@ -57,7 +57,7 @@ def cycle(db, supervisor, *, demo_file=None, poll=True, upload=False, sender=Non
         result['youtube']={'status':'disabled'}
     return result
 
-def run_archive_cycle(db_path):
+def run_archive_cycle(db_path, allow_production=False):
     try:
         from clip_archive import archive_next
 
@@ -66,15 +66,32 @@ def run_archive_cycle(db_path):
 
         # Share the existing idle archive thread: never add another transfer beside capture.
         from highlight_archive import archive_one, refresh
+        from highlight_scheduler import prepare as prepare_highlights, mirror, run_one
+        from turso_store import execute
         highlight_status = 'unknown'
+        production_status = 'idle'
         try:
+            prepare_highlights(execute)
+            with closing(connect(db_path)) as local:
+                mirror(local,execute)
             if result.get('status') == 'idle':
                 highlight_status = archive_one(db_path)
+                if allow_production and highlight_status == 'idle':
+                    from maintenance import path as maintenance_path
+                    if not maintenance_path(db_path,'request').exists():
+                        with closing(connect(db_path)) as local:
+                            eligible = not local.execute("SELECT 1 FROM clip_jobs WHERE status IN ('queued','running') LIMIT 1").fetchone()
+                            eligible = eligible and control_enabled(local)
+                        if eligible:
+                            production_status=run_one(db_path,on_claim=lambda:refresh(db_path,highlight_status,production_status='running'))
+                            with closing(connect(db_path)) as local:
+                                mirror(local,execute)
         except Exception as exc:
             highlight_status = 'error'
-            print('HIGHLIGHT: ARCHIVE FAILED', type(exc).__name__, flush=True)
+            production_status = 'error'
+            print('HIGHLIGHT: ARCHIVE/PRODUCTION FAILED', type(exc).__name__, flush=True)
         try:
-            refresh(db_path, highlight_status)
+            refresh(db_path, highlight_status, production_status=production_status)
         except Exception as exc:
             print('HIGHLIGHT: STATUS UNAVAILABLE', type(exc).__name__, flush=True)
         print('HIGHLIGHT: ARCHIVE', highlight_status, flush=True)
@@ -240,6 +257,10 @@ def main():
             catalog.restore_catalog(db)
             import turso_media as media
             media.restore_media(db)
+            if args.execute:
+                from highlight_scheduler import prepare as prepare_highlights
+                from turso_store import execute as execute_highlights
+                prepare_highlights(execute_highlights)
 
             import os
             from threading import Thread
@@ -284,7 +305,7 @@ def main():
                 else:
                     set_enabled(db, True)
                     print("PRODUCTION: ENABLED", flush=True)
-                print("PRODUCTION: v60.7.4b PILOT recording_limit_min=30 worker_timeout_s=2700 workers=1 sequential_cycles=1 dashboard_recovery=1 low_memory_profile=1 job_diagnostics=1 shared_production_slot=1 maintenance=1 process_state_check=1 production_early_guard=1 staged_export=1 highlight_spool=1 highlight_archive=1 staged_worker=1 staged_worker_auto=0", flush=True)
+                print("PRODUCTION: v60.7.4c PILOT recording_limit_min=30 worker_timeout_s=2700 workers=1 sequential_cycles=1 dashboard_recovery=1 low_memory_profile=1 job_diagnostics=1 shared_production_slot=1 maintenance=1 process_state_check=1 production_early_guard=1 staged_export=1 highlight_spool=1 highlight_archive=1 staged_worker=1 staged_worker_auto=1 idle_only=1", flush=True)
 
         recovery_pending = bool(args.persistent_history and args.execute and active)
         recovery_uncertain = False
@@ -406,7 +427,7 @@ def main():
                     if archive_thread is None or not archive_thread.is_alive():
                         archive_thread = Thread(
                             target=run_archive_cycle,
-                            args=(args.db,),
+                            args=(args.db, bool(args.execute and supervisor.execute and not maintenance.blocked and not recovery_pending)),
                             daemon=True
                         )
                         archive_thread.start()

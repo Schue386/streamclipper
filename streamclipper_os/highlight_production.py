@@ -61,16 +61,33 @@ def restore_window(id,root,*,execute=None,decode=None,storage=None):
     finally: shutil.rmtree(stage,ignore_errors=True)
 
 
+class UncertainProcess(RuntimeError):
+    pass
+
+
 def run_process(command,log_path,timeout=900):
-    """New session; timeout signals only that session, never the live capture group."""
+    """Return only after the dedicated session is proven inactive."""
+    from maintenance import group_statuses
     with Path(log_path).open('xb') as log:
         p=subprocess.Popen(command,stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
-        try: return p.wait(timeout=timeout)
+        try:
+            code=p.wait(timeout=timeout)
         except BaseException:
-            try: os.killpg(p.pid,signal.SIGKILL)
-            except ProcessLookupError: pass
-            p.wait(timeout=10)
+            try:
+                try: os.killpg(p.pid,signal.SIGKILL)
+                except ProcessLookupError: pass
+                p.wait(timeout=10)
+                if group_statuses({p.pid}).get(p.pid) not in ('gone','zombie_only'):
+                    raise UncertainProcess('Production session not proven stopped')
+            except Exception as exc:
+                raise UncertainProcess('Production session not proven stopped') from exc
             raise
+        try:
+            if group_statuses({p.pid}).get(p.pid) not in ('gone','zombie_only'):
+                raise UncertainProcess('Production session not proven stopped')
+        except Exception as exc:
+            raise UncertainProcess('Production session not proven stopped') from exc
+        return code
 
 
 def check_output(entry,out,inspect=None):
