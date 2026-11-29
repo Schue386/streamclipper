@@ -1,0 +1,95 @@
+"""Independent, single-window renderer. Outputs stay in a private staging directory.
+No network, publication or queue-state changes. Cloud invocation uses the existing RAM profile.
+"""
+import argparse
+import json
+import math
+from pathlib import Path
+from streamclipper.live import highlight_queue as queue
+
+
+def validate_window(m):
+    def number(x):
+        return type(x) in (float,int) and math.isfinite(x)
+    t0,t1=m['t0'],m['t1']; c=m['clip']
+    if not number(t0) or not number(t1) or not 0<=t0<t1 or t1-t0>120:
+        raise ValueError('Unsupported window duration')
+    if not isinstance(c,dict) or not all(number(c.get(k)) for k in ('start','end','peak','score')):
+        raise ValueError('Invalid moment')
+    if not t0<=c['start']<=c['peak']<=c['end']<=t1:
+        raise ValueError('Moment outside window')
+    segs=c.get('segments')
+    if not isinstance(segs,list) or not 1<=len(segs)<=128:
+        raise ValueError('Invalid segments')
+    for s in segs:
+        if not isinstance(s,dict) or not all(number(s.get(k)) for k in ('src_s','src_e')) or not t0<=s['src_s']<s['src_e']<=t1:
+            raise ValueError('Segment outside window')
+    if not isinstance(c.get('hook_headline'),str) or len(c['hook_headline'])>2048:
+        raise ValueError('Invalid headline')
+    if not isinstance(m.get('options'),dict): raise ValueError('Invalid options')
+    return c,t0,t1
+
+
+def pilot_options(saved):
+    # Reconstruct the existing supervisor's default profile rather than following
+    # arbitrary persisted file paths, presets or external model/LLM options.
+    from types import SimpleNamespace
+    from streamclipper.options import resolve_options
+    opts=resolve_options(SimpleNamespace(ratio='9:16'),{})
+    if opts['hook_mode']=='uncut-16x9-stack' and opts['layout']=='split': opts['layout']='uncut-stack'
+    opts.update(timeline_min=61.0,timeline_limit=90.0)
+    if queue.canonical(saved)!=queue.canonical(opts):
+        raise ValueError('Archived production profile differs from supported pilot')
+    return opts
+
+
+def produce(entry, out, *, make=None, render=None, options=None, assets=None, shift=None, scope=None):
+    """Use the same plan/render/gate as the original live worker; never register a clip here."""
+    from contextlib import nullcontext
+    m,_,video=queue.load(entry); c,t0,t1=validate_window(m)
+    if options is None: options=pilot_options
+    opts=options(m['options'])
+    if make is None:
+        from streamclipper.commands import make_stream_clip as make
+    if render is None:
+        from streamclipper.gate import render_and_gate
+        from streamclipper.live.render_guard import publish_render
+        def render(plan,target): return publish_render(render_and_gate,plan,target)
+    if assets is None:
+        from streamclipper.env import ensure_bundled_assets, find_capcut_local
+        assets=ensure_bundled_assets(find_capcut_local(),install=False)
+    if shift is None:
+        from streamclipper.live.engine import shift_clip as shift
+    out=Path(out).resolve(); out.mkdir(mode=0o700,parents=True,exist_ok=False)
+    name='HIGHLIGHT_'+Path(entry).name[:24]
+    with scope if scope is not None else nullcontext():
+        plan=make(shift(c,-t0),0,name,video,'',t1-t0,out,opts,assets,{},no_draft=True,portable=False,llm='none')
+        if plan.get('name')!=name: raise ValueError('Unexpected output identity')
+        target=out/(name+'.mp4')
+        if render(plan,target) is not True: raise ValueError('Export gate rejected clip')
+    gate=target.with_suffix('.gate.json'); timeline=target.with_suffix('.timeline.json')
+    if any(p.is_symlink() or not p.is_file() for p in (target,gate,timeline)):
+        raise ValueError('Missing staged output')
+    if json.loads(gate.read_text(encoding='utf-8')).get('pass') is not True:
+        raise ValueError('Gate evidence missing')
+    receipt=dict(id=Path(entry).name,filename=target.name,sha256=queue.digest(target),size=target.stat().st_size)
+    if not 0<receipt['size']<=queue.MAX_BYTES: raise ValueError('Output outside archive limit')
+    # The receipt is written last. No files are placed in the existing clip catalog scan.
+    tmp=out/'receipt.tmp'; tmp.write_bytes(queue.canonical(receipt)); tmp.replace(out/'receipt.json')
+    return receipt
+
+
+def main():
+    p=argparse.ArgumentParser(description='Render one verified window into private staging')
+    p.add_argument('entry'); p.add_argument('out'); args=p.parse_args()
+    from streamclipper.util import render_low_memory_worker, isolate_children
+    from streamclipper.live.render_guard import Guard, production_scope
+    from streamclipper.live.production import ProductionSlot
+    if not render_low_memory_worker(): raise SystemExit('Existing cloud production profile and dedicated session required')
+    isolate_children(True)  # cloud profile keeps subprocesses in this worker's group
+    guard=Guard(); guard.check()
+    with ProductionSlot().acquire(0) as granted:
+        if not granted: raise SystemExit('Production slot unavailable')
+        produce(args.entry,args.out,scope=production_scope(guard))
+
+if __name__=='__main__': main()
