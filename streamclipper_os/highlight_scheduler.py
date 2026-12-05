@@ -38,7 +38,7 @@ IDLE = '''NOT EXISTS(SELECT 1 FROM clip_jobs WHERE status IN ('queued','running'
 CLAIM = '''INSERT INTO highlight_attempts_v1(id,owner,attempts,state,retry_at,error)
  SELECT q.id,?,1,'running',0,'' FROM highlight_queue_v1 q LEFT JOIN highlight_attempts_v1 a ON a.id=q.id
  WHERE q.status='pending' AND (a.id IS NULL OR (a.state='retry' AND a.retry_at<=? AND a.attempts<3))
- AND NOT EXISTS(SELECT 1 FROM highlight_attempts_v1 WHERE state='running') AND EXISTS(SELECT 1 FROM maintenance_v1 WHERE id=1 AND paused=0) AND '''+IDLE+' AND '+RIGHTS_Q+'''
+ AND NOT EXISTS(SELECT 1 FROM highlight_attempts_v1 WHERE state='running') AND EXISTS(SELECT 1 FROM maintenance_v1 WHERE id=1 AND (paused=0 OR (paused=1 AND EXISTS(SELECT 1 FROM production_mode_v1 WHERE id=1 AND enabled=1)))) AND '''+IDLE+' AND '+RIGHTS_Q+'''
  ORDER BY q.verified_at,q.id LIMIT 1
  ON CONFLICT(id) DO UPDATE SET owner=excluded.owner,attempts=highlight_attempts_v1.attempts+1,
  state='running',retry_at=0,error='' WHERE highlight_attempts_v1.state='retry'
@@ -74,6 +74,8 @@ FAIL_TRIGGER = """CREATE TRIGGER IF NOT EXISTS highlight_failed_v1 AFTER UPDATE 
 
 
 def prepare(execute):
+    from maintenance import MODE_SCHEMA, MODE_INIT
+    execute([(MODE_SCHEMA,()),(MODE_INIT,())])
     execute([(sql,()) for sql in (QUEUE_SCHEMA,CLAIMS,UNIQUE,RESULTS,RECORD_GUARD,COMMIT,FAIL_TRIGGER)])
 
 

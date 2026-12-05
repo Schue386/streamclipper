@@ -15,10 +15,16 @@ SCHEMA = """CREATE TABLE IF NOT EXISTS maintenance_v1 (
 INIT = 'INSERT OR IGNORE INTO maintenance_v1(id,paused,changed_at) VALUES(1,0,?)'
 READ = 'SELECT paused FROM maintenance_v1 WHERE id=1'
 SET = 'UPDATE maintenance_v1 SET paused=?,changed_at=?,ready_at=NULL WHERE id=1 RETURNING paused'
+MODE_SCHEMA = 'CREATE TABLE IF NOT EXISTS production_mode_v1 (id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL CHECK(enabled IN (0,1)))'
+MODE_INIT = 'INSERT OR IGNORE INTO production_mode_v1 VALUES(1,0)'
+MODE_READ = 'SELECT enabled FROM production_mode_v1 WHERE id=1'
+MODE_ON = "UPDATE production_mode_v1 SET enabled=1 WHERE id=1 AND EXISTS(SELECT 1 FROM maintenance_v1 WHERE id=1 AND paused=1 AND ready_at IS NOT NULL) AND NOT EXISTS(SELECT 1 FROM clip_jobs WHERE status IN ('queued','running')) AND NOT EXISTS(SELECT 1 FROM highlight_attempts_v1 WHERE state='running') RETURNING enabled"
+MODE_OFF = 'UPDATE production_mode_v1 SET enabled=0 WHERE id=1 RETURNING enabled'
 UNARCHIVED = """SELECT COUNT(*) FROM clips c JOIN clip_review r ON r.clip_id=c.clip_id
  LEFT JOIN clip_media m ON m.clip_id=c.clip_id WHERE r.quality_status='passed'
  AND (m.clip_id IS NULL OR m.sha256 IS NOT r.file_sha256 OR m.file_size IS NOT r.file_size)"""
 READY = """UPDATE maintenance_v1 SET ready_at=? WHERE id=1 AND paused=1
+ AND NOT EXISTS(SELECT 1 FROM production_mode_v1 WHERE enabled=1)
  AND NOT EXISTS(SELECT 1 FROM clip_jobs WHERE status='running')
  AND NOT EXISTS(SELECT 1 FROM highlight_attempts_v1 WHERE state='running')
  AND (""" + UNARCHIVED + """)=0 RETURNING paused"""
@@ -173,7 +179,7 @@ def group_statuses(ids, root=None, probe=None):
 class Maintenance:
     def __init__(self,db_path, enabled=True):
         self.db_path=db_path; self.enabled=enabled; self.paused=None if enabled else False
-        self.ready=False; self.blocked=enabled; self.error=None; self.groups=set(); self.imports_failed=False
+        self.production=False; self.ready=False; self.blocked=enabled; self.error=None; self.groups=set(); self.imports_failed=False
         self.last_remote_try=0.; self.next_ready_try=0.
         self.orphan_groups=set(); self.group_checks={}; self.zombie_groups_cleared=0
         if enabled:
@@ -181,7 +187,7 @@ class Maintenance:
             self.publish(['Wartungszustand wird geladen'])
 
     def publish(self,reasons):
-        try: write_file(path(self.db_path,'state'),dict(at=time.time(),paused=self.paused,ready=self.ready,blocked=self.blocked,reasons=reasons,error=self.error,live_groups=sum(v=='live' for v in self.group_checks.values()),unknown_groups=sum(v=='unknown' for v in self.group_checks.values()),zombie_groups_cleared=self.zombie_groups_cleared))
+        try: write_file(path(self.db_path,'state'),dict(at=time.time(),paused=self.paused,production=self.production,ready=self.ready,blocked=self.blocked,reasons=reasons,error=self.error,live_groups=sum(v=='live' for v in self.group_checks.values()),unknown_groups=sum(v=='unknown' for v in self.group_checks.values()),zombie_groups_cleared=self.zombie_groups_cleared))
         except OSError: pass
 
     def remember(self, supervisor):
@@ -208,13 +214,25 @@ class Maintenance:
         req=read_file(path(self.db_path,'request'))
         action=req.get('action')
         if action=='pause': self.blocked=True; self.ready=False
-        if self.paused is None or action in ('pause','resume'):
+        if self.paused is None or action in ('pause','resume','produce','stop_production'):
             if time.monotonic()-self.last_remote_try>=5:
                 self.last_remote_try=time.monotonic()
                 try:
                     if self.paused is None:
-                        self.paused=scalar(remote([(SCHEMA,()),(INIT,(time.time(),)),(READ,())])[-1])
+                        states=remote([(SCHEMA,()),(INIT,(time.time(),)),(MODE_SCHEMA,()),(MODE_INIT,()),(READ,()),(MODE_READ,())])
+                        self.production=scalar(states[-1])
+                        self.paused=scalar(states[-2])
+                    if action in ('produce','stop_production'):
+                        if action=='produce':
+                            if recovery or not supervisor.execute or self.paused is not True or supervisor.active or self.orphan_groups or supervisor.archive_busy or not (self.ready or self.production):
+                                raise ValueError('Production not eligible')
+                            self.production=scalar(remote([(MODE_ON,())])[0])
+                        else:
+                            self.production=scalar(remote([(MODE_OFF,())])[0])
+                        path(self.db_path,'request').unlink(missing_ok=True)
+                        self.ready=False; self.next_ready_try=0.
                     if action in ('pause','resume'):
+                        if self.production: raise ValueError('Stop production first')
                         if action=='resume' and (recovery or not supervisor.execute or self.paused is not True):
                             # Never clear a separate recovery or execution safety gate.
                             if self.paused is False and not recovery and supervisor.execute:
@@ -245,7 +263,10 @@ class Maintenance:
         if isinstance(imports,list) and any(x.get('errors',0) or x.get('reason')=='file limit exceeded' for x in imports if isinstance(x,dict)):
             self.imports_failed=True
         reasons=[]
-        if self.blocked:
+        if self.production:
+            self.ready=False
+            reasons.append('Clip-Produktion aktiv – Aufnahmen und Deployment gesperrt')
+        elif self.blocked:
             if self.paused is not True or self.error or path(self.db_path,'request').exists():
                 if self.paused is not False or self.error or path(self.db_path,'request').exists():
                     reasons.append('Wartungszustand noch nicht bestätigt')
@@ -265,7 +286,7 @@ class Maintenance:
             if reasons: self.ready=False
         else: self.ready=False
         self.publish(reasons)
-        result['maintenance']={'paused':self.paused,'ready':self.ready,'blocked':self.blocked,'reasons':reasons}
+        result['maintenance']={'paused':self.paused,'production':self.production,'ready':self.ready,'blocked':self.blocked,'reasons':reasons}
 
 
 def state(db,monitor):
@@ -284,6 +305,7 @@ def state(db,monitor):
 def form(db,monitor,csrf):
     s=state(db,monitor)
     if s.get('pending'): title='Wartungsanforderung wird verarbeitet'
+    elif s.get('production'): title='Clip-Produktion – Aufnahmen gesperrt'
     elif s.get('ready'): title='Wartungsbereit – Deployment möglich'
     elif s.get('paused') is True: title='Wartung vorbereitet – Abschluss läuft'
     elif monitor.get('unresolved'): title='Auftragswiederherstellung erforderlich – Wartung gesperrt'
@@ -296,7 +318,11 @@ def form(db,monitor,csrf):
     if monitor.get('unresolved'):
         out+='<p class="note">Wartungssteuerung erst nach sicherer Auftragswiederherstellung verfügbar.</p>'
     if s.get('ready'): out+='<p>Neue Aufnahmen gesperrt. Vor dem Deployment diesen Status prüfen. Nach dem Update den Betrieb erst freigeben, wenn die alte Instanz beendet ist.</p>'
-    if not s.get('pending') and s.get('paused') is not None and not monitor.get('unresolved') and monitor.get('phase')=='running':
+    if not s.get('pending') and not monitor.get('unresolved') and monitor.get('phase')=='running' and (s.get('production') or s.get('ready')):
+        action='stop_production' if s.get('production') else 'produce'
+        label='Clip-Produktion stoppen' if s.get('production') else 'Clip-Produktion starten'
+        out+='<form method="post" action="/maintenance"><input type="hidden" name="action" value="'+action+'"><input type="hidden" name="csrf" value="'+escape(csrf,quote=True)+'"><button>'+label+'</button></form>'
+    if not s.get('production') and not s.get('pending') and s.get('paused') is not None and not monitor.get('unresolved') and monitor.get('phase')=='running':
         action='resume' if s['paused'] else 'pause'
         if action=='pause' or s.get('ready'):
             label='Betrieb wieder freigeben' if action=='resume' else 'Wartung vorbereiten'
@@ -320,12 +346,15 @@ def handle(handler,db,monitor_reader,csrf):
         fields=parse_qs(raw.decode('utf-8'),strict_parsing=True,max_num_fields=3,keep_blank_values=True)
         if any(len(v)!=1 for v in fields.values()) or set(fields)-{'action','csrf','confirmed'}: raise ValueError()
         action=fields['action'][0]
-        if action not in ('pause','resume'): raise ValueError()
+        if action not in ('pause','resume','produce','stop_production'): raise ValueError()
         if not hmac.compare_digest(fields['csrf'][0].encode(),csrf.encode()): return handler.respond(403,b'Invalid token')
         if action=='resume' and fields.get('confirmed')!=['yes']: return handler.respond(403,b'Confirmation required')
     except (KeyError,ValueError,UnicodeError,OSError): return handler.respond(400,b'Invalid request')
     monitor=monitor_reader(); s=state(db,monitor)
-    if monitor.get('unresolved') or monitor.get('phase')!='running' or s.get('pending') or s.get('paused') is not (action=='resume'):
+    if monitor.get('unresolved') or monitor.get('phase')!='running' or s.get('pending') or not (
+        (action=='produce' and s.get('ready') and not s.get('production')) or
+        (action=='stop_production' and s.get('production')) or
+        (action in ('pause','resume') and not s.get('production') and s.get('paused') is (action=='resume'))):
         return handler.respond(409,b'State changed; reload dashboard')
     try: write_file(path(db,'request'),dict(action=action,at=time.time()),exclusive=True)
     except FileExistsError: return handler.respond(409,b'Request already pending')
