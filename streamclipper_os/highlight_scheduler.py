@@ -140,23 +140,35 @@ def run_one(db_path,execute=None,decode=row_values,renderer=prepare_and_render,a
     # unknown process termination or an uncertain commit leaves the claim held.
     tmp=Path(tempfile.mkdtemp(prefix='sc-queued-',dir=Path(db_path).resolve().parent))
     cleanup=False
+    phase='prepare'
+    started=time.monotonic()
     try:
         try:
             if on_claim is not None:on_claim()
+            phase='source_validation'
             before=pending_record(hid,execute,decode)
+            phase='restore_render_review'
             target,receipt,review=renderer(hid,tmp/'work',execute=execute,decode=decode)
             if pending_record(hid,execute,decode)!=before:raise ValueError('Source changed')
+            phase='archive'
             verified=archive(target,review)
             if pending_record(hid,execute,decode)!=before:raise ValueError('Source changed after archive')
         except UncertainProcess:
             raise
         except Exception as exc:
             cleanup=True  # verified worker exit or failure before launch; raw window remains in MEGA
-            return failed(execute,token,type(exc).__name__,decode)
+            elapsed=round(time.monotonic()-started,1)
+            detail=getattr(exc,'production_code','')
+            error=f'{phase}:{type(exc).__name__}:{detail}:elapsed={elapsed}s'
+            print(f'HIGHLIGHT: FAILED {hid[:12]} {error}',flush=True)
+            return failed(execute,token,error,decode)
+        phase='commit'
         persist(execute,token,before,review,verified,decode)
+        print(f'HIGHLIGHT: COMPLETED {hid[:12]} elapsed={round(time.monotonic()-started,1)}s',flush=True)
         cleanup=True
         return 'completed'
-    except Exception:
+    except Exception as exc:
+        print(f'HIGHLIGHT: UNCERTAIN {hid[:12]} phase={phase} error={type(exc).__name__}',flush=True)
         return 'claim_or_commit_uncertain'
     finally:
         if cleanup:shutil.rmtree(tmp,ignore_errors=True)

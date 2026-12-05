@@ -61,6 +61,12 @@ def restore_window(id,root,*,execute=None,decode=None,storage=None):
     finally: shutil.rmtree(stage,ignore_errors=True)
 
 
+class ProductionFailure(RuntimeError):
+    def __init__(self, code):
+        self.production_code=code
+        super().__init__(code)
+
+
 class UncertainProcess(RuntimeError):
     pass
 
@@ -113,7 +119,8 @@ def render_verified(entry,work,*,timeout=900):
     work=Path(work).resolve(); work.mkdir(mode=0o700,parents=True,exist_ok=False)
     out=work/'result'
     code=run_process([sys.executable,'-m','streamclipper.live.queued_render',str(Path(entry).resolve()),str(out)],work/'worker.log',timeout)
-    if code!=0: raise RuntimeError('Independent production failed')
+    if code!=0:
+        raise ProductionFailure(f'render_exit_{code}')
     return check_output(entry,out)
 
 
