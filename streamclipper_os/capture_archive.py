@@ -31,6 +31,12 @@ class GuardedStorage:
                 deadline=time.monotonic()+240
                 while proc.poll() is None:
                     s=sample(); w=s.get('working_bytes'); c=s.get('current_bytes'); l=s.get('limit_bytes')
+                    metrics=read_metrics(self.db_path)
+                    cpu=metrics.get('cpu_percent_quota')
+                    if (metrics.get('stale')
+                        or not isinstance(cpu,(int,float))
+                        or not 0<=cpu<=80):
+                        raise Deferred('Archive CPU capacity unavailable')
                     if (not all(isinstance(x,(int,float)) for x in (w,c,l)) or l<=0
                         or w>=min(320*MIB,l*.625) or c>=min(420*MIB,l*.82)
                         or time.monotonic()>=deadline):

@@ -8,7 +8,12 @@ class RenderTest(unittest.TestCase):
                 t=threading.Thread(target=s.serve_forever); t.start()
                 try:
                     url=f'http://127.0.0.1:{s.server_port}'
-                    self.assertEqual(urllib.request.urlopen(url+'/health').status,200)
+                    with self.assertRaises(urllib.error.HTTPError) as e:
+                        urllib.request.urlopen(url+'/health')
+                    self.assertEqual(e.exception.code,503)
+                    from unittest.mock import patch
+                    with patch('render_host.read_state', return_value={'phase':'running','recording':'enabled'}):
+                        self.assertEqual(urllib.request.urlopen(url+'/health').status,200)
                     with self.assertRaises(urllib.error.HTTPError) as e: urllib.request.urlopen(url+'/')
                     self.assertEqual(e.exception.code,401)
                     auth='Basic '+base64.b64encode(('admin:'+'a'*24).encode()).decode()
