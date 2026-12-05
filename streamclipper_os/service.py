@@ -305,7 +305,7 @@ def main():
                 else:
                     set_enabled(db, True)
                     print("PRODUCTION: ENABLED", flush=True)
-                print("PRODUCTION: v60.7.6a PILOT recording_limit_min=30 worker_timeout_s=2700 workers=1 sequential_cycles=1 dashboard_recovery=1 low_memory_profile=1 job_diagnostics=1 shared_production_slot=1 maintenance=1 process_state_check=1 production_early_guard=1 staged_export=1 highlight_spool=1 highlight_archive=1 staged_worker=1 staged_worker_auto=1 idle_only=1 capacity_probe=1 parallel_reservation_staged=1 shared_capture_guard=1 bounded_segment_index=1 coverage_observations=1 parallel_enabled=0", flush=True)
+                print("PRODUCTION: v60.7.6b PILOT capture_archive_guarded=1 recording_limit_min=30 worker_timeout_s=2700 workers=1 sequential_cycles=1 dashboard_recovery=1 low_memory_profile=1 job_diagnostics=1 shared_production_slot=1 maintenance=1 process_state_check=1 production_early_guard=1 staged_export=1 highlight_spool=1 highlight_archive=1 staged_worker=1 staged_worker_auto=1 idle_only=1 capacity_probe=1 parallel_reservation_staged=1 shared_capture_guard=1 bounded_segment_index=1 coverage_observations=1 parallel_enabled=0", flush=True)
 
         recovery_pending = bool(args.persistent_history and args.execute and active)
         recovery_uncertain = False
@@ -315,6 +315,7 @@ def main():
 
         next_poll=0.0
         archive_thread = None
+        next_capture_archive = 0.0
         diagnostics = Diagnostics(args.db) if args.persistent_history and args.execute else None
         maintenance = Maintenance(args.db, enabled=bool(args.persistent_history and args.execute))
         from capture_capacity import Probe as CapacityProbe
@@ -432,6 +433,26 @@ def main():
                             args=(args.db, bool(args.execute and supervisor.execute and not maintenance.blocked and not recovery_pending)),
                             daemon=True
                         )
+                        archive_thread.start()
+
+                # Reuse the same archive slot; never start a second transfer or renderer.
+                if (do_poll and maintenance.enabled and args.persistent_history
+                    and os.getenv('STREAMCLIPPER_DATA_SYNC') == '1'
+                    and os.getenv('STREAMCLIPPER_AUTO_ARCHIVE') == '1'
+                    and os.getenv('STREAMCLIPPER_V58_TEST') != '1'
+                    and not os.getenv('STREAMCLIPPER_VERIFY_CLIP_ID')
+                    and supervisor.active and not maintenance.blocked
+                    and not maintenance.orphan_groups and not recovery_pending
+                    and result.get('jobs',{}).get('status') == 'ok'
+                    and result.get('catalog',{}).get('status') == 'ok'
+                    and current >= next_capture_archive
+                    and (archive_thread is None or not archive_thread.is_alive())):
+                    from capture_archive import permitted, run_capture_archive
+                    from resource_guard import read_metrics
+                    from highlight_archive import snapshot
+                    if snapshot(args.db).get('local_pending') and permitted(read_metrics(args.db)):
+                        next_capture_archive = current + 60
+                        archive_thread = Thread(target=run_capture_archive,args=(args.db,),daemon=True)
                         archive_thread.start()
 
                 if maintenance.enabled:

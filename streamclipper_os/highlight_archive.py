@@ -116,7 +116,7 @@ def form(db_path):
     from html import escape
     s=snapshot(db_path)
     count=lambda k: 'nicht verfügbar' if s.get(k) is None else str(s[k])
-    labels={'archived':'Sicherung bestätigt','idle':'Keine lokale Sicherung offen','permission_blocked':'Berechtigung fehlt','error':'Sicherung fehlgeschlagen','unknown':'Noch keine aktuelle Rückmeldung'}
+    labels={'capacity_wait':'Sicherung wartet auf Ressourcen','archived':'Sicherung bestätigt','idle':'Keine lokale Sicherung offen','permission_blocked':'Berechtigung fehlt','error':'Sicherung fehlgeschlagen','unknown':'Noch keine aktuelle Rückmeldung'}
     production = '<p>Produktionsreserviert: '+escape(count('remote_running'))+' | Wiederholung: '+escape(count('remote_retry'))+' | Endgültig fehlgeschlagen: '+escape(count('remote_failed'))+' | Archiviert und fertig: '+escape(count('remote_done'))+'</p>'
     production_labels={'idle':'Keine Nachproduktion gestartet','running':'Produktionsauftrag reserviert','completed':'Clip dauerhaft gespeichert','retry':'Wiederholung geplant','failed':'Versuchslimit erreicht','memory_wait':'RAM-Freigabe fehlt','idle_or_reserved':'Kein freier Produktionsauftrag','claim_or_commit_uncertain':'Reservierung/Ergebnis unklar – Sicherheitsblockade','error':'Produktions-/Katalogprüfung fehlgeschlagen'}
     production += '<p>Produktionsstatus: '+escape(production_labels.get(s.get('production_status'),'nicht verfügbar'))+'</p>'
