@@ -10,7 +10,7 @@ from streamclipper.effects import any_on, check_effects, effects_of
 from streamclipper.layout import _norm_to_px, capcut_y, caption_anchor, layout_boxes, probe_video
 from streamclipper.options import resolve_bgm
 from streamclipper.story import _inside_word, grid_off_word, off_word
-from streamclipper.util import DRAFT_FPS, file_tag, fwd, run_cmd
+from streamclipper.util import DRAFT_FPS, file_tag, fwd, render_low_memory_worker, run_cmd
 
 
 def plan_clip_spec(
@@ -289,7 +289,13 @@ def plan_clip_spec(
 def extract_window(src: Path, start: float, end: float, out_dir: Path) -> Path:
     """Clip window file [start, end] at the source resolution (CRF 16 veryfast, AAC 48 kHz); cached."""
     out_dir.mkdir(parents=True, exist_ok=True)
-    out = out_dir / f"{Path(src).stem}_win_{int(start * 1000)}_{int(end * 1000)}_{file_tag(src, start, end, 'w1')}.mp4"
+    cloud_worker = render_low_memory_worker()
+    profile = f"w1-fps{DRAFT_FPS:g}" if cloud_worker else "w1"
+    tag = file_tag(src, start, end, profile)
+    out = out_dir / f"{Path(src).stem}_win_{int(start * 1000)}_{int(end * 1000)}_{tag}.mp4"
+    rate_filter = []
+    if cloud_worker and probe_video(src)["fps"] > DRAFT_FPS:
+        rate_filter = ["-vf", f"fps={DRAFT_FPS:g}"]
     if out.is_file():
         return out
     tmp = out.with_name(out.stem + ".part.mp4")
@@ -310,6 +316,7 @@ def extract_window(src: Path, start: float, end: float, out_dir: Path) -> Path:
             "0:v:0",
             "-map",
             "0:a:0?",
+            *rate_filter,
             "-c:v",
             "libx264",
             "-preset",
