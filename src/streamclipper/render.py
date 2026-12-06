@@ -677,7 +677,7 @@ def render_plan_mp4(plan: dict, out_mp4: Path) -> Path:
             "-profile:v",
             "high",
             "-preset",
-            "veryfast" if render_low_memory_worker() else "medium",
+            "ultrafast" if render_low_memory_worker() else "medium",
             "-crf",
             "20",
             "-maxrate",

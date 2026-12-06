@@ -1,3 +1,4 @@
+from streamclipper.util import render_low_memory_worker
 """Video probing, webcam detection, panel rendering and canvas geometry."""
 
 import json
@@ -347,7 +348,7 @@ def _encode_panel(video_path: Path, out_mp4: Path, filter_complex: str, ss_args:
         cmd += ["-map", "0:a:0?", "-c:a", "aac", "-b:a", "192k", "-ar", "48000"]
     else:
         cmd += ["-an"]
-    cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "17", "-pix_fmt", "yuv420p", str(tmp)]
+    cmd += ["-c:v", "libx264", "-preset", ("ultrafast" if render_low_memory_worker() else "veryfast"), "-crf", "17", "-pix_fmt", "yuv420p", str(tmp)]
     run_cmd(cmd, what)
     os.replace(tmp, out_mp4)
 
