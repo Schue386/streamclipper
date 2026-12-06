@@ -468,6 +468,34 @@ def render_plan_mp4(plan: dict, out_mp4: Path) -> Path:
     ag, labels, mix = _audio_graph(lanes, segs, p1_idx, has_audio, sfx, len(lanes), enh)
     tail, alab = mix_tail(labels, mix, p1_bgm_idx)
     p1_all_inputs = p1_inputs + sfx_inputs + bgm_inputs
+
+    if has_audio and render_low_memory_worker():
+        cache = rdir / "audio_mix_cache.wav"
+        graph = rdir / "audio_mix_cache.txt"
+        graph.write_text(
+            ";\n".join(ag + tail + [
+                f"{alab}anull[aout]"
+            ]),
+            encoding="utf-8",
+        )
+        print("PRODUCTION: Preparing audio mix", flush=True)
+        run_cmd(
+            [
+                "ffmpeg", "-y", "-hide_banner",
+                "-loglevel", "error",
+                *p1_all_inputs,
+                *_graph_args(graph.name),
+                "-map", "[aout]",
+                "-c:a", "pcm_f32le",
+                str(cache.resolve()),
+            ],
+            "prepare reusable audio mix",
+            cwd=rdir,
+        )
+        p1_all_inputs = ["-i", str(cache.resolve())]
+        ag, tail, alab = [], [], "[0:a]"
+        print("PRODUCTION: Audio mix ready", flush=True)
+
     # Loudness: measure the mix, then gain (+ compressor stage) + limiter, re-measured until within
     # 0.3 LU of -11 LUFS. (Two-pass loudnorm cannot stay linear at -11 LUFS / -1.5 dBTP on stream audio
     # and its dynamic fallback lands around -13.7 LUFS with peaks near 0 dBTP, so it is not used.)
