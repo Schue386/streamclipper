@@ -162,6 +162,10 @@ def production_error_tail(tmp):
             'SIGKILL',
             'SIGTERM',
         )
+        failures = re.findall(
+            r"^GATE_FAILURE: ([^\r\n]{1,300})",
+            detail, re.MULTILINE)
+        result.extend("Gate: " + x for x in failures[:12])
         for marker in patterns:
             if marker.lower() in detail.lower():
                 result.append(marker)

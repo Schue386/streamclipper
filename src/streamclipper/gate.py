@@ -408,6 +408,10 @@ def render_and_gate(plan: dict, out_mp4: Path, black_background: bool = False) -
         ]
     print("PRODUCTION DETAIL: QUALITY_RESULT", flush=True)
     ok = print_gate_table(f"EXPORT GATE: {mp4.name}", rows)
+    for check, status, detail in rows:
+        if status == "FAIL":
+            safe = " ".join(str(detail).split())[:240]
+            print(f"GATE_FAILURE: {check}: {safe}", flush=True)
     # <name>.gate.json: the same table for the dashboard's audit view
     write_json_atomic(mp4.with_name(f"{mp4.stem}.gate.json"), {"pass": ok, "rows": [list(r) for r in rows]})
     if ok:
