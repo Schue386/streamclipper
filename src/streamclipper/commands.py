@@ -553,6 +553,7 @@ def make_stream_clip(
     # the window starts on the 1/30 s grid, so cut points snapped in source time stay where they are
     ws = max(0.0, math.floor((clip["start"] - 1.0) * DRAFT_FPS) / DRAFT_FPS)
     we = min(total_dur, clip["end"] + 1.0)
+    print("PRODUCTION DETAIL: WINDOW_EXTRACTION", flush=True)
     if url:
         url_key = hashlib.sha1(url.encode("utf-8")).hexdigest()[:10]
         win_file = work_dir / "windows" / f"{url_key}_{int(ws * 1000)}_{int(we * 1000)}.mp4"
@@ -560,7 +561,9 @@ def make_stream_clip(
             download_slice(url, ws, we, win_file)
     else:
         win_file = extract_window(src, ws, we, work_dir / "windows")
+    print("PRODUCTION DETAIL: WINDOW_PROBE", flush=True)
     wmeta = probe_video(win_file)
+    print("PRODUCTION DETAIL: LAYOUT_DETECTION", flush=True)
     if opts.get("cam_crop"):
         if "cam" not in boxes:
             boxes["cam"], boxes["game"] = clip_boxes(win_file, wmeta, opts)
@@ -577,15 +580,18 @@ def make_stream_clip(
         opts = dict(opts, caption_style=style)
     clip["caption_style"] = style
     words = clip.get("words") or []
+    print("PRODUCTION DETAIL: CAPTION_PREPARATION", flush=True)
     if asr:
         words = _rescue_clip_words(words, win_file, ws, wmeta["dur"], asr, work_dir / "analysis", idx)
     if opts.get("layout") == "speaker" and words:  # the active speaker switches only while someone talks
         opts = dict(opts, speech_spans=speech_spans(words, ws))
+    print("PRODUCTION DETAIL: LAYOUT_PANEL_RENDER", flush=True)
     panels = render_layout_panels(win_file, wmeta, opts, cam_box, game_box, None, None, work_dir / "panels")
     if panels.get("speaker_note"):
         print(f"Clip {idx + 1} {panels['speaker_note']}")
     if panels.get("caption_note"):
         print(f"Clip {idx + 1} {panels['caption_note']}")
+    print("PRODUCTION DETAIL: AUDIO_LOUDNESS", flush=True)
     volume = loudness_gain(measure_loudness(Path(panels["main_src"])))
 
     def piece(a, b, kind):
@@ -601,7 +607,9 @@ def make_stream_clip(
         if spans:
             segs = cut_black(segs, spans, words)
     verbatim = (win_file, ws, 0.0, wmeta["dur"], asr, work_dir / "analysis")
+    print("PRODUCTION DETAIL: FILLER_PROCESSING", flush=True)
     segs, words, removed = _apply_fillers(segs, words, clip["peak"], opts, f"Clip {idx + 1}", verbatim, ws)
+    print("PRODUCTION DETAIL: TIMELINE_FIT", flush=True)
     segs = fit_timeline(segs, words, limit=opts.get("timeline_limit", 59.5))
     if opts.get("timeline_min"):
         length = sum(s["cut_end"] - s["cut_start"] for s in segs)
@@ -620,6 +628,7 @@ def make_stream_clip(
             print(f"Clip {idx + 1}: --translate-to {target_lang} needs --llm ollama or --llm gemini; kept original.")
     if opts.get("profanity_filter"):
         hook = " ".join(mask_profanity(w) for w in hook.split(" "))
+    print("PRODUCTION DETAIL: TIMELINE_SPEC", flush=True)
     spec = plan_clip_spec(
         proj_name,
         panels,
@@ -644,6 +653,7 @@ def make_stream_clip(
     if portable:
         spec["portable"] = True
     spec_out = work_dir / f"{proj_name}_spec.json"
+    print("PRODUCTION DETAIL: FINAL_CLIP_PLAN", flush=True)
     plan = make_clip_plan(
         proj_name,
         proj_name,  # the draft name is set once the draft is written
@@ -662,7 +672,9 @@ def make_stream_clip(
         hook,
         spec_out,
     )
+    print("PRODUCTION DETAIL: VIDEO_EFFECTS", flush=True)
     _finish_effects(plan, spec, panels, removed, ws, f"Clip {idx + 1}")
+    print("PRODUCTION DETAIL: SAVE_CLIP_PLAN", flush=True)
     spec_out.write_text(json.dumps(spec, indent=2, ensure_ascii=False), encoding="utf-8")
     if not no_draft:
         plan["draft"] = build_from_spec_dict(spec).name

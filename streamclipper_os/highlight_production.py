@@ -11,6 +11,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from streamclipper.live import highlight_queue as queue
 from highlight_archive import REMOTE, RIGHTS, row_values
@@ -71,13 +72,41 @@ class UncertainProcess(RuntimeError):
     pass
 
 
+
+def report_production_stage(log_path, started):
+    try:
+        with Path(log_path).open('rb') as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell()-16384))
+            raw = f.read(16384)
+        stages = re.findall(
+            rb'^PRODUCTION (?:STAGE|DETAIL): ([A-Z_]+)',
+            raw, re.MULTILINE)
+        stage = stages[-1].decode('ascii') if stages else 'STARTING'
+        elapsed = time.monotonic() - started
+        print(f'HIGHLIGHT: PROGRESS stage={stage} elapsed={elapsed:.1f}s',
+              flush=True)
+    except OSError:
+        pass
+
+
 def run_process(command,log_path,timeout=1800):
     """Return only after the dedicated session is proven inactive."""
     from maintenance import group_statuses
     with Path(log_path).open('xb') as log:
         p=subprocess.Popen(command,stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
         try:
-            code=p.wait(timeout=timeout)
+            started=time.monotonic()
+            deadline=started+timeout
+            while True:
+                remaining=deadline-time.monotonic()
+                if remaining<=0:
+                    raise subprocess.TimeoutExpired(command,timeout)
+                try:
+                    code=p.wait(timeout=min(15,remaining))
+                    break
+                except subprocess.TimeoutExpired:
+                    report_production_stage(log_path,started)
         except BaseException:
             try:
                 try: os.killpg(p.pid,signal.SIGKILL)

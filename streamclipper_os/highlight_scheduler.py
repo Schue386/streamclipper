@@ -124,6 +124,52 @@ def archive_output(path,review):
     return dict(status='verified',provider='mega',remote_path=remote,sha256=sha,size=size)
 
 
+
+def production_error_tail(tmp):
+    log = tmp / 'work' / 'production' / 'worker.log'
+    try:
+        with log.open('rb') as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell()-65536))
+            raw = f.read(65536)
+        detail = raw.decode('utf-8', errors='replace')
+        stages = re.findall(
+            r'^PRODUCTION (?:STAGE|DETAIL): ([A-Z_]{1,64})',
+            detail, re.MULTILINE)
+        result = ['Last stage: ' + stages[-1]] if stages else []
+        patterns = (
+            'TimeoutExpired',
+            'MemoryError',
+            'Cannot allocate memory',
+            'Out of memory',
+            'Resource temporarily unavailable',
+            'No space left on device',
+            'Permission denied',
+            'Invalid data found when processing input',
+            'Error while opening encoder',
+            'Error initializing output stream',
+            'Error reinitializing filters',
+            'Conversion failed',
+            'Broken pipe',
+            'No such file or directory',
+            'Export gate rejected clip',
+            'Timeline duration',
+            'SkipClip',
+            'ToolError',
+            'RuntimeError',
+            'ValueError',
+            'CalledProcessError',
+            'SIGKILL',
+            'SIGTERM',
+        )
+        for marker in patterns:
+            if marker.lower() in detail.lower():
+                result.append(marker)
+        return ' | '.join(result) or 'Worker log: no recognized error'
+    except OSError:
+        return ''
+
+
 def run_one(db_path,execute=None,decode=row_values,renderer=prepare_and_render,archive=archive_output,budget=None,on_claim=None):
     if execute is None:
         from turso_store import execute
@@ -160,6 +206,9 @@ def run_one(db_path,execute=None,decode=row_values,renderer=prepare_and_render,a
             elapsed=round(time.monotonic()-started,1)
             detail=getattr(exc,'production_code','')
             error=f'{phase}:{type(exc).__name__}:{detail}:elapsed={elapsed}s'
+            diagnostic = production_error_tail(tmp)
+            if diagnostic:
+                error += '\\nWORKER LOG:\\n' + diagnostic
             print(f'HIGHLIGHT: FAILED {hid[:12]} {error}',flush=True)
             return failed(execute,token,error,decode)
         phase='commit'

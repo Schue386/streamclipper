@@ -398,20 +398,25 @@ def render_and_gate(plan: dict, out_mp4: Path, black_background: bool = False) -
     Render, run the export gate and, when it passes, write <name>_thumb.jpg. black_background: the source is
     black on purpose (the style gallery's sample), so blackdetect is N/A instead of FAIL.
     """
+    print("PRODUCTION DETAIL: FINAL_MP4_RENDER", flush=True)
     mp4 = render_plan_mp4(plan, out_mp4)
+    print("PRODUCTION DETAIL: EXPORT_QUALITY_CHECK", flush=True)
     rows = gate_mp4(mp4)
     if black_background:
         rows = [
             (c, "N/A", "black sample background on purpose") if c == "blackdetect" else (c, s, d) for c, s, d in rows
         ]
+    print("PRODUCTION DETAIL: QUALITY_RESULT", flush=True)
     ok = print_gate_table(f"EXPORT GATE: {mp4.name}", rows)
     # <name>.gate.json: the same table for the dashboard's audit view
     write_json_atomic(mp4.with_name(f"{mp4.stem}.gate.json"), {"pass": ok, "rows": [list(r) for r in rows]})
     if ok:
         try:
+            print("PRODUCTION DETAIL: THUMBNAIL_CREATION", flush=True)
             make_thumbnail(plan, mp4)
         except (ToolError, OSError, ValueError) as e:
             print(f"Thumbnail skipped for {mp4.name}: {e}")
+    print("PRODUCTION DETAIL: RENDER_FINISHED", flush=True)
     return ok
 
 

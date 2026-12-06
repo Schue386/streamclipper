@@ -4,8 +4,17 @@ No network, publication or queue-state changes. Cloud invocation uses the existi
 import argparse
 import json
 import math
+import time
 from pathlib import Path
 from streamclipper.live import highlight_queue as queue
+
+
+_production_started = time.monotonic()
+
+
+def production_stage(stage):
+    elapsed = time.monotonic() - _production_started
+    print(f'PRODUCTION STAGE: {stage} elapsed={elapsed:.1f}s', flush=True)
 
 
 def validate_window(m):
@@ -46,8 +55,10 @@ def pilot_options(saved):
 def produce(entry, out, *, make=None, render=None, options=None, assets=None, shift=None, scope=None):
     """Use the same plan/render/gate as the original live worker; never register a clip here."""
     from contextlib import nullcontext
+    production_stage('VALIDATE_SOURCE')
     m,_,video=queue.load(entry); c,t0,t1=validate_window(m)
     if options is None: options=pilot_options
+    production_stage('LOAD_PROFILE')
     opts=options(m['options'])
     if make is None:
         from streamclipper.commands import make_stream_clip as make
@@ -55,6 +66,7 @@ def produce(entry, out, *, make=None, render=None, options=None, assets=None, sh
         from streamclipper.gate import render_and_gate
         from streamclipper.live.render_guard import publish_render
         def render(plan,target): return publish_render(render_and_gate,plan,target)
+    production_stage('LOAD_ASSETS')
     if assets is None:
         from streamclipper.env import ensure_bundled_assets, find_capcut_local
         assets=ensure_bundled_assets(find_capcut_local(),install=False)
@@ -63,10 +75,14 @@ def produce(entry, out, *, make=None, render=None, options=None, assets=None, sh
     out=Path(out).resolve(); out.mkdir(mode=0o700,parents=True,exist_ok=False)
     name='HIGHLIGHT_'+Path(entry).name[:24]
     with scope if scope is not None else nullcontext():
+        production_stage('BUILD_CLIP_PLAN')
         plan=make(shift(c,-t0),0,name,video,'',t1-t0,out,opts,assets,{},no_draft=True,portable=False,llm='none')
+        production_stage('CLIP_PLAN_READY')
         if plan.get('name')!=name: raise ValueError('Unexpected output identity')
         target=out/(name+'.mp4')
+        production_stage('RENDER_AND_GATE')
         if render(plan,target) is not True: raise ValueError('Export gate rejected clip')
+    production_stage('VERIFY_OUTPUT')
     gate=target.with_suffix('.gate.json'); timeline=target.with_suffix('.timeline.json')
     if any(p.is_symlink() or not p.is_file() for p in (target,gate,timeline)):
         raise ValueError('Missing staged output')
@@ -76,6 +92,7 @@ def produce(entry, out, *, make=None, render=None, options=None, assets=None, sh
     if not 0<receipt['size']<=queue.MAX_BYTES: raise ValueError('Output outside archive limit')
     # The receipt is written last. No files are placed in the existing clip catalog scan.
     tmp=out/'receipt.tmp'; tmp.write_bytes(queue.canonical(receipt)); tmp.replace(out/'receipt.json')
+    production_stage('OUTPUT_READY')
     return receipt
 
 
