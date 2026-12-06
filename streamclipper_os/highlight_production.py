@@ -71,7 +71,7 @@ class UncertainProcess(RuntimeError):
     pass
 
 
-def run_process(command,log_path,timeout=900):
+def run_process(command,log_path,timeout=1800):
     """Return only after the dedicated session is proven inactive."""
     from maintenance import group_statuses
     with Path(log_path).open('xb') as log:
@@ -113,7 +113,7 @@ def check_output(entry,out,inspect=None):
     return target,r,review
 
 
-def render_verified(entry,work,*,timeout=900):
+def render_verified(entry,work,*,timeout=1800):
     """For a future exclusive coordinator only. Returns a staged clip, not a catalog registration."""
     queue.load(entry)
     work=Path(work).resolve(); work.mkdir(mode=0o700,parents=True,exist_ok=False)
