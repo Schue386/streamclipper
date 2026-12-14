@@ -52,6 +52,85 @@ def pilot_options(saved):
     return opts
 
 
+
+def editorial_check(c):
+    import re
+
+    words = [
+        (w["s"], w["w"].lower())
+        for w in c.get("words") or []
+        if c["start"] <= w["s"] < c["end"]
+    ]
+
+    if len(words) < 8:
+        return "REVIEW_AUDIO"
+
+    def near(t, lo, hi):
+        return " ".join(re.findall(
+            r"\w+",
+            " ".join(
+                w for ts, w in words
+                if lo <= ts-t <= hi
+            )
+        ))
+
+    setup = (
+        r"\b(wenn|letzte[rsn]?|nur noch|passt auf|"
+        r"wartet|gleich|versuch\w*|schaff\w*|"
+        r"auf einmal|plötzlich|dachte)\b"
+    )
+
+    payoff = (
+        r"\b(gewonnen|geschafft|getroffen|"
+        r"verloren|gestorben|daneben|rekt|"
+        r"besiegt|clutch|tor|rausgeflogen|"
+        r"umgefallen|explodiert|rekord|"
+        r"gekillt|erwischt)\b"
+    )
+
+    reaction = (
+        r"\b(niemals|unfassbar|unglaublich|"
+        r"oh mein gott|wie bitte|was war das|"
+        r"nicht dein ernst|ich kann nicht mehr|"
+        r"wie geil|nein nein|keine chance)\b"
+    )
+
+    for t, _ in words:
+        if abs(t-c["peak"]) > 15:
+            continue
+
+        hypothese = r"\b(?:hätt|wär|würd)(?:e|en|est|st|et|t)?\b"
+        if re.search(hypothese, near(t, -3, 0)):
+            continue
+        if re.match(hypothese, near(t, 0.01, 1.5)):
+            continue
+        if not re.search(payoff, near(t, 0, 0)):
+            continue
+
+        if re.search(
+            r"\b(nicht|kein|nie|hätte|würde)\b",
+            near(t, -1.5, 0)
+        ):
+            continue
+
+        if (
+            re.search(setup, near(t, -18, -0.01))
+            and re.search(reaction, near(t, 0.01, 8))
+        ):
+            return "PASS"
+
+    intro = near(c["start"], 0, 22)
+
+    if re.search(
+        r"wie geht ?s euch|wie geht es euch|"
+        r"was geht ab|willkommen zurück",
+        intro
+    ):
+        return "INTRO"
+
+    return "REVIEW_CONTEXT"
+
+
 def produce(entry, out, *, make=None, render=None, options=None, assets=None, shift=None, scope=None):
     """Use the same plan/render/gate as the original live worker; never register a clip here."""
     from contextlib import nullcontext
@@ -138,6 +217,15 @@ print(json.dumps([
                 "ASR_SKIPPED_" + type(exc).__name__.upper()
             )
 
+    if make is None:
+        verdict = editorial_check(c)
+        production_stage("EDITORIAL_" + verdict)
+        if verdict != "PASS":
+            raise SystemExit({
+                "INTRO":42,
+                "REVIEW_AUDIO":43,
+                "REVIEW_CONTEXT":44
+            }[verdict])
     if make is None:
         from streamclipper.commands import make_stream_clip as make
     if render is None:

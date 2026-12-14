@@ -37,7 +37,7 @@ IDLE = '''NOT EXISTS(SELECT 1 FROM clip_jobs WHERE status IN ('queued','running'
  WHERE j.id IS NULL OR j.status NOT IN ('completed','failed'))'''
 CLAIM = '''INSERT INTO highlight_attempts_v1(id,owner,attempts,state,retry_at,error)
  SELECT q.id,?,1,'running',0,'' FROM highlight_queue_v1 q LEFT JOIN highlight_attempts_v1 a ON a.id=q.id
- WHERE q.status='pending' AND (a.id IS NULL OR (a.state='retry' AND a.retry_at<=? AND a.attempts<3))
+ WHERE q.status='pending' AND NOT EXISTS(SELECT 1 FROM editorial_hold_v1 e WHERE e.id=q.id) AND (a.id IS NULL OR (a.state='retry' AND a.retry_at<=? AND a.attempts<3))
  AND NOT EXISTS(SELECT 1 FROM highlight_attempts_v1 WHERE state='running') AND EXISTS(SELECT 1 FROM maintenance_v1 WHERE id=1 AND (paused=0 OR (paused=1 AND EXISTS(SELECT 1 FROM production_mode_v1 WHERE id=1 AND enabled=1)))) AND '''+IDLE+' AND '+RIGHTS_Q+'''
  ORDER BY q.verified_at,q.id LIMIT 1
  ON CONFLICT(id) DO UPDATE SET owner=excluded.owner,attempts=highlight_attempts_v1.attempts+1,
@@ -73,10 +73,19 @@ FAIL_TRIGGER = """CREATE TRIGGER IF NOT EXISTS highlight_failed_v1 AFTER UPDATE 
  WHEN NEW.state='failed' BEGIN UPDATE highlight_queue_v1 SET status='failed' WHERE id=NEW.id; END"""
 
 
+HOLD = """CREATE TABLE IF NOT EXISTS editorial_hold_v1(
+ id TEXT PRIMARY KEY, reason TEXT NOT NULL, owner TEXT NOT NULL)"""
+
+RELEASE = """CREATE TRIGGER IF NOT EXISTS editorial_release_v1
+ AFTER INSERT ON editorial_hold_v1 BEGIN
+ DELETE FROM highlight_attempts_v1
+ WHERE id=NEW.id AND owner=NEW.owner AND state='running';
+ END"""
+
 def prepare(execute):
     from maintenance import MODE_SCHEMA, MODE_INIT
     execute([(MODE_SCHEMA,()),(MODE_INIT,())])
-    execute([(sql,()) for sql in (QUEUE_SCHEMA,CLAIMS,UNIQUE,RESULTS,RECORD_GUARD,COMMIT,FAIL_TRIGGER)])
+    execute([(sql,()) for sql in (QUEUE_SCHEMA,CLAIMS,HOLD,RELEASE,UNIQUE,RESULTS,RECORD_GUARD,COMMIT,FAIL_TRIGGER)])
 
 
 def claim(execute,decode=row_values,clock=time.time):
@@ -187,6 +196,27 @@ def run_one(db_path,execute=None,decode=row_values,renderer=prepare_and_render,a
             elapsed=round(time.monotonic()-started,1)
             detail=getattr(exc,'production_code','')
             error=f'{phase}:{type(exc).__name__}:{detail}:elapsed={elapsed}s'
+            reason = {
+                "render_exit_42":"INTRO",
+                "render_exit_43":"REVIEW_AUDIO",
+                "render_exit_44":"REVIEW_CONTEXT"
+            }.get(detail)
+
+            if reason and phase=="restore_render_review":
+                sql = """INSERT INTO editorial_hold_v1(id,reason,owner)
+                    SELECT id,?,owner FROM highlight_attempts_v1
+                    WHERE id=? AND owner=? AND state='running'
+                    RETURNING id"""
+                if decode(execute([
+                    (sql,(reason,hid,owner))
+                ])[0]) != [(hid,)]:
+                    raise ValueError("Editorial status uncertain")
+
+                print(
+                    f"HIGHLIGHT: FILTERED {hid[:12]} {reason}",
+                    flush=True
+                )
+                return "filtered"
             diagnostic = production_error_tail(tmp)
             if diagnostic:
                 error += '\\nWORKER LOG:\\n' + diagnostic

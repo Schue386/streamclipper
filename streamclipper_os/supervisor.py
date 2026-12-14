@@ -437,7 +437,7 @@ class Supervisor:
                             command.extend([
                                 "--stop-after", "30",
                                 "--buffer-min", "5",
-                                "--max-clips-per-hour", "2",
+                                "--max-clips-per-hour", "6",
                                 "--ratio", "9:16",
                                 "--asr", "none" if cloud_profile() else "full",
                                 "--device", "cpu",

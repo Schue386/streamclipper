@@ -76,7 +76,7 @@ def run_archive_cycle(db_path, allow_production=False):
                 mirror(local,execute)
             if result.get('status') == 'idle':
                 highlight_status = archive_one(db_path)
-                if allow_production and highlight_status == 'idle':
+                if False and allow_production and highlight_status == 'idle':
                     from maintenance import path as maintenance_path
                     if not maintenance_path(db_path,'request').exists():
                         with closing(connect(db_path)) as local:
