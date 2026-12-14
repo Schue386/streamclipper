@@ -244,7 +244,7 @@ def main():
     if args.persistent_history and args.execute:
         if (
             not production_configured()
-            or args.workers != 1
+            or args.workers not in (1, 2)
             or args.timeout != 2700
             or args.demo_file
             or args.once
