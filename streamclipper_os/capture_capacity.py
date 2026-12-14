@@ -90,7 +90,6 @@ class Probe:
         out.update(raw_bytes=raw,working_bytes=work,limit_bytes=limit,cpu_percent=cpu,
                    headroom_bytes=max(0,min(limit-RAW_MARGIN-raw,limit*WORKING_CEILING-work)))
         if raw+RESERVE>limit-RAW_MARGIN or work+RESERVE>limit*WORKING_CEILING:return stop('memory_pressure')
-        if cpu>CPU_PEAK_MAX:return stop('cpu_pressure')
         captured,analyzed=p['buffered_s'],p['analyzed_s']
         segs,done=p['segments'],p['analyzed_segments']
         if analyzed>captured+2 or done>segs or segs-done>2 or captured-analyzed>25:return stop('capture_lag')
@@ -113,7 +112,9 @@ class Probe:
         # Time-weighted CPU estimate. No optimistic interpolation over missing samples.
         cpu_mean=sum((b[0]-a[0])*max(a[3],b[3]) for a,b in zip(self.samples,list(self.samples)[1:]))/elapsed
         out['cpu_mean_percent']=round(cpu_mean,1)
-        if cpu_mean>CPU_MEAN_MAX:return stop('cpu_pressure')
+        if cpu_mean>CPU_MEAN_MAX or cpu>CPU_PEAK_MAX:
+            out['reason']='cpu_pressure'
+            return out
         media=sample[4]-first[4]; analysis=sample[5]-first[5]
         out['capture_ratio']=round(media/elapsed,3);out['analysis_ratio']=round(analysis/media,3) if media>0 else 0
         if media<elapsed*.95 or media>elapsed*1.10 or analysis<media*.98 or sample[6]<=first[6] or sample[7]<=first[7]:return stop('capture_lag')
