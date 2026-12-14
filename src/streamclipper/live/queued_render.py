@@ -60,6 +60,84 @@ def produce(entry, out, *, make=None, render=None, options=None, assets=None, sh
     if options is None: options=pilot_options
     production_stage('LOAD_PROFILE')
     opts=options(m['options'])
+
+    import os, sys, subprocess
+    model = os.getenv("ASR_MODEL_DIR")
+    if make is None and model and not c.get("words"):
+        production_stage("ASR_DE")
+        script = """
+import sys, json
+from faster_whisper import WhisperModel
+
+m = WhisperModel(
+    sys.argv[1],
+    device="cpu",
+    compute_type="int8",
+    cpu_threads=1,
+    local_files_only=True
+)
+
+segments, _ = m.transcribe(
+    sys.argv[2],
+    language="de",
+    beam_size=1,
+    word_timestamps=True,
+    condition_on_previous_text=False,
+    vad_filter=False
+)
+
+print(json.dumps([
+    dict(w=w.word.strip(), s=w.start, e=w.end)
+    for seg in segments
+    for w in seg.words or []
+    if w.word.strip() and w.end > w.start
+]))
+"""
+        try:
+            from streamclipper.live.render_guard import (
+                Guard, guarded_run, ProductionMemoryError
+            )
+
+            deadline = time.monotonic() + 300
+
+            class ASRGuard(Guard):
+                def check(self):
+                    super().check()
+                    if time.monotonic() >= deadline:
+                        raise subprocess.TimeoutExpired("ASR", 300)
+
+            guard = ASRGuard()
+
+            try:
+                result = guarded_run(
+                    [sys.executable, "-c", script,
+                     model, str(video)],
+                    dict(capture_output=True),
+                    guard
+                )
+                result.check_returncode()
+                raw = result.stdout
+            except ProductionMemoryError as exc:
+                production_stage("ASR_MEMORY_LIMIT")
+                raise subprocess.SubprocessError(
+                    "ASR memory protection"
+                ) from exc
+            words = [
+                dict(w, s=w["s"]+t0, e=w["e"]+t0)
+                for w in json.loads(raw)
+                if 0 <= w["s"] < t1-t0
+            ]
+            c = dict(c, words=words)
+            production_stage(f"ASR_WORDS_{len(words)}")
+        except (
+            OSError,
+            ValueError,
+            subprocess.SubprocessError
+        ) as exc:
+            production_stage(
+                "ASR_SKIPPED_" + type(exc).__name__.upper()
+            )
+
     if make is None:
         from streamclipper.commands import make_stream_clip as make
     if render is None:
@@ -76,6 +154,15 @@ def produce(entry, out, *, make=None, render=None, options=None, assets=None, sh
     name='HIGHLIGHT_'+Path(entry).name[:24]
     with scope if scope is not None else nullcontext():
         production_stage('BUILD_CLIP_PLAN')
+        from streamclipper.story import CATEGORY_HOOKS, DEFAULT_HOOKS
+        templates = {
+            h.upper()
+            for group in (DEFAULT_HOOKS, *CATEGORY_HOOKS.values())
+            for h in group
+        }
+        if c.get('hook_headline', '').strip().upper() in templates:
+            c = dict(c, hook_headline='')
+            print('PRODUCTION: Generic hook removed', flush=True)
         plan=make(shift(c,-t0),0,name,video,'',t1-t0,out,opts,assets,{},no_draft=True,portable=False,llm='none')
         production_stage('CLIP_PLAN_READY')
         if plan.get('name')!=name: raise ValueError('Unexpected output identity')

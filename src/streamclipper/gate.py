@@ -125,7 +125,7 @@ def gate_mp4(path: Path, timeline_json: Path = None) -> list:
             "-i",
             str(path),
             "-vf",
-            "blackdetect=d=0.1:pix_th=0.12",
+            "blackdetect=d=0.1:pix_th=0.12,fps=2,scale=160:-2,freezedetect=n=-40dB:d=8",
             "-af",
             "ebur128=peak=true",
             "-f",
@@ -135,6 +135,8 @@ def gate_mp4(path: Path, timeline_json: Path = None) -> list:
         f"loudness/black scan of {path.name}",
     )
     err = res.stderr or ""
+    for start in re.findall(r"lavfi[.]freezedetect[.]freeze_start: *([0-9.]+)", err):
+        row("static_scene", True, f"Low motion >=8s from {start}s", "WARN")
     li, tp = ebur128_summary(err)
     row("loudness", li is not None and abs(li + 11.0) <= 1.0, f"I={li} LUFS (target -11 +/- 1)")
     row("true_peak", tp is not None and tp <= -1.0, f"TP={tp} dBTP (max -1.0)")
