@@ -134,42 +134,19 @@ def production_error_tail(tmp):
             raw = f.read(65536)
         detail = raw.decode('utf-8', errors='replace')
         stages = re.findall(
-            r'^PRODUCTION (?:STAGE|DETAIL): ([A-Z_]{1,64})',
+            r'^PRODUCTION (?:STAGE|DETAIL): ([A-Z0-9_]{1,64})',
             detail, re.MULTILINE)
         result = ['Last stage: ' + stages[-1]] if stages else []
-        patterns = (
-            'TimeoutExpired',
-            'MemoryError',
-            'Cannot allocate memory',
-            'Out of memory',
-            'Resource temporarily unavailable',
-            'No space left on device',
-            'Permission denied',
-            'Invalid data found when processing input',
-            'Error while opening encoder',
-            'Error initializing output stream',
-            'Error reinitializing filters',
-            'Conversion failed',
-            'Broken pipe',
-            'No such file or directory',
-            'Export gate rejected clip',
-            'Timeline duration',
-            'SkipClip',
-            'ToolError',
-            'RuntimeError',
-            'ValueError',
-            'CalledProcessError',
-            'SIGKILL',
-            'SIGTERM',
-        )
+        causes = re.findall(r'^WORKER_FAILURE: ([^\r\n]{1,480})\r?$', detail, re.MULTILINE)
+        if causes:
+            result.append("Cause: " + causes[-1])
+        elif detail.strip().endswith("Production slot unavailable"):
+            result.append("Production slot unavailable")
         failures = re.findall(
             r"^GATE_FAILURE: ([^\r\n]{1,300})",
             detail, re.MULTILINE)
         result.extend("Gate: " + x for x in failures[:12])
-        for marker in patterns:
-            if marker.lower() in detail.lower():
-                result.append(marker)
-        return ' | '.join(result) or 'Worker log: no recognized error'
+        return ' | '.join(result) or 'Worker log: no failure detail'
     except OSError:
         return ''
 

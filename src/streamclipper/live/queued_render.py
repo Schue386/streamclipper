@@ -109,4 +109,64 @@ def main():
         if not granted: raise SystemExit('Production slot unavailable')
         produce(args.entry,args.out,scope=production_scope(guard))
 
-if __name__=='__main__': main()
+def failure_detail(exc):
+    import re
+    import subprocess
+    import traceback
+    from streamclipper.live.render_guard import ProductionMemoryError
+    from streamclipper.util import ToolError
+
+    cause = exc.__cause__ or exc
+    fields = [type(exc).__name__]
+
+    if cause is not exc:
+        fields.append("caused by " + type(cause).__name__)
+
+    if isinstance(cause, ProductionMemoryError):
+        fields.append(str(cause))
+    elif isinstance(cause, subprocess.TimeoutExpired):
+        fields.append(f"timeout={cause.timeout:g}s")
+    elif isinstance(cause, OSError) and cause.errno is not None:
+        fields.append(f"errno={cause.errno}")
+    elif isinstance(cause, ValueError) and str(cause) == "Export gate rejected clip":
+        fields.append("Export gate rejected clip")
+    elif isinstance(cause, ToolError):
+        headline, _, stderr = str(cause).partition("\n")
+        command = re.search(
+            r"failed \((ffmpeg|ffprobe) exit code (-?\d+)\):?$",
+            headline
+        )
+        if command:
+            fields.append(f"{command[1]} exit={command[2]}")
+            for reason in (
+                "Cannot allocate memory",
+                "Out of memory",
+                "Resource temporarily unavailable",
+                "No space left on device",
+                "Permission denied",
+                "Error while opening encoder",
+                "Error reinitializing filters",
+                "Conversion failed"
+            ):
+                if reason.lower() in stderr.lower():
+                    fields.append(reason)
+                    break
+
+    frames = traceback.extract_tb(exc.__traceback__, limit=-2)
+    if frames:
+        frame = frames[-1]
+        if len(frames) == 2 and frame.name == "run_cmd":
+            frame = frames[0]
+        fields.append(f"{Path(frame.filename).name}:{frame.lineno} in {frame.name}")
+
+    return " | ".join(fields)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:
+        import traceback
+        traceback.print_exc()
+        print("WORKER_FAILURE: " + failure_detail(exc), flush=True)
+        raise SystemExit(1) from None

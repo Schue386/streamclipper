@@ -80,7 +80,7 @@ def report_production_stage(log_path, started):
             f.seek(max(0, f.tell()-16384))
             raw = f.read(16384)
         stages = re.findall(
-            rb'^PRODUCTION (?:STAGE|DETAIL): ([A-Z_]+)',
+            rb'^PRODUCTION (?:STAGE|DETAIL): ([A-Z0-9_]+)',
             raw, re.MULTILINE)
         stage = stages[-1].decode('ascii') if stages else 'STARTING'
         elapsed = time.monotonic() - started

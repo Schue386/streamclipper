@@ -57,7 +57,10 @@ class Guard:
         if working >= limit * (350/512) or (current >= limit * (460/512) and working >= limit * (300/512)):
             self.stopped += 1
             self.tripped = True
-            raise ProductionMemoryError('Production memory safety threshold reached')
+            raise ProductionMemoryError(
+                f'Production memory safety threshold reached (working={working / MIB:.1f} MiB, '
+                f'total={current / MIB:.1f} MiB, limit={limit / MIB:.1f} MiB)'
+            )
 
 
 @contextlib.contextmanager
@@ -86,7 +89,11 @@ def tune_encoder(cmd):
         return cmd
     if not any(a in ('-c:v', '-codec:v', '-vcodec') and b == 'libx264' for a,b in zip(cmd,cmd[1:])):
         return cmd
-    return cmd[:-1] + ['-x264-params','rc-lookahead=0:sync-lookahead=0:bframes=0:ref=1',cmd[-1]]
+    params = 'rc-lookahead=0:sync-lookahead=0:bframes=0:ref=1'
+    pairs = list(zip(cmd, cmd[1:]))
+    if ('-profile:v', 'high') in pairs and ('-preset', 'ultrafast') in pairs:
+        params += ':8x8dct=1'
+    return cmd[:-1] + ['-x264-params', params, cmd[-1]]
 
 
 def guarded_run(cmd, kwargs, guard):
