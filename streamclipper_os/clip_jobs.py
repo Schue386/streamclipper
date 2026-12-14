@@ -184,8 +184,10 @@ def production_candidates(db, authorized_channels):
     return candidates
 
 
-def enqueue_production(db, authorized_channels):
+def enqueue_production(db, authorized_channels, max_active=1):
     """Queue one authorized production job."""
+    if max_active not in (1, 2):
+        raise ValueError("Invalid production capacity")
     with db:
         db.execute("BEGIN IMMEDIATE")
 
@@ -194,12 +196,27 @@ def enqueue_production(db, authorized_channels):
             WHERE status IN ('queued','running')
         """).fetchone()[0]
 
-        if active:
+        if active >= max_active:
             return 0
 
         candidates = production_candidates(
             db, authorized_channels
         )
+
+        if not candidates:
+            return 0
+
+        occupied = {
+            row[0] for row in db.execute(
+                "SELECT channel FROM clip_jobs "
+                "WHERE status IN ('queued','running')"
+            )
+        }
+
+        candidates = [
+            item for item in candidates
+            if item["channel"] not in occupied
+        ]
 
         if not candidates:
             return 0

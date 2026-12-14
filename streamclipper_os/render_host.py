@@ -17,7 +17,7 @@ def monitoring_command(production=False):
         str(Path(__file__).resolve().parent / "service.py"),
         "--db", "/tmp/streamclipper.sqlite3",
         "--out", "/tmp/live_clips",
-        "--workers", "1",
+        "--workers", "2",
         "--interval", "120",
         "--persistent-history"
     ]

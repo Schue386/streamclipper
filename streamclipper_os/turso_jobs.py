@@ -368,8 +368,10 @@ def restore_jobs(db):
     return counts
 
 
-def reserve_production_job(job_id, stream_id, channel, owner):
-    """Atomically reserve one persisted production job."""
+def reserve_production_job(job_id, stream_id, channel, owner, max_active=1):
+    """Atomically reserve a bounded production slot."""
+    if max_active not in (1, 2):
+        raise ValueError("Invalid production capacity")
     from stream_monitor import now
 
     result = execute([
@@ -385,9 +387,20 @@ def reserve_production_job(job_id, stream_id, channel, owner):
               AND j.channel=?
               AND j.status='queued'
 
-              AND NOT EXISTS (
-                  SELECT 1 FROM clip_jobs
+              AND (
+                  SELECT COUNT(*) FROM clip_jobs
                   WHERE status='running'
+              ) < ?
+
+              AND NOT EXISTS (
+                  SELECT 1 FROM clip_jobs a
+                  WHERE a.status='running'
+                    AND NOT EXISTS (
+                        SELECT 1 FROM job_reservations r
+                        WHERE r.platform=a.platform
+                          AND r.stream_id=a.stream_id
+                          AND r.owner=?
+                    )
               )
 
               AND NOT EXISTS (
@@ -397,13 +410,26 @@ def reserve_production_job(job_id, stream_id, channel, owner):
                     ON x.platform=r.platform
                    AND x.stream_id=r.stream_id
                   WHERE x.id IS NULL
-                     OR x.status NOT IN ('completed','failed')
+                     OR (
+                         x.status NOT IN ('completed','failed')
+                         AND (r.owner<>? OR x.status<>'running')
+                     )
               )
+
+              AND (
+                  SELECT COUNT(*)
+                  FROM job_reservations r
+                  LEFT JOIN clip_jobs x
+                    ON x.platform=r.platform
+                   AND x.stream_id=r.stream_id
+                  WHERE x.id IS NULL
+                     OR x.status NOT IN ('completed','failed')
+              ) < ?
 
             ON CONFLICT(platform,stream_id)
             DO NOTHING
             RETURNING owner
-        """, (owner,now(),job_id,stream_id,channel))
+        """, (owner,now(),job_id,stream_id,channel,max_active,owner,owner,max_active))
     ])[0]
 
     rows = result["rows"]

@@ -163,6 +163,8 @@ class Supervisor:
         self.spawn=popen_factory or subprocess.Popen
         self.active={}
         self.capture_guard = None
+        self.parallel_ready = False
+        self.parallel_key = None
         self.reservation_owner = uuid.uuid4().hex
         self.persistent_jobs = False
         self.archive_busy = False
@@ -338,6 +340,42 @@ class Supervisor:
             and rights_ok
         ):
             while len(self.active)<self.max_workers:
+                if self.persistent_jobs and cloud_profile() and self.active:
+                    if len(self.active) != 1:
+                        break
+                    if self.capture_guard is None:
+                        break
+                    if self.capture_guard.cooldown_remaining():
+                        break
+
+                    from capture_capacity import read as read_capacity
+                    db_path = self.db.execute(
+                        "PRAGMA database_list"
+                    ).fetchone()[2]
+
+                    capacity = read_capacity(db_path) if db_path else {}
+
+                    if not capacity.get("estimate_positive"):
+                        break
+
+                    if not self.parallel_ready:
+                        break
+                    jid = next(iter(self.active))
+                    row = self.db.execute(
+                        "SELECT attempts,status FROM clip_jobs WHERE id=?",
+                        (jid,)
+                    ).fetchone()
+                    if not row or row[1] != "running":
+                        break
+                    if self.parallel_key != (jid,row[0]):
+                        break
+
+                    if self.archive_busy or self.maintenance_blocked:
+                        break
+                if self.persistent_jobs and cloud_profile() and not may_launch():
+                    memory_blocked = True
+                    print("SUPERVISOR: WORKER RAM BLOCKED", flush=True)
+                    break
                 plan=plan_next(self.db,self.output_root)
                 if plan is None:break
                 if self.persistent_jobs:
@@ -348,7 +386,50 @@ class Supervisor:
                     if self.db.execute(
                         "SELECT COUNT(*) FROM jobs_pending"
                     ).fetchone()[0]:
-                        break
+                        from turso_jobs import save_pending
+                        from turso_store import StoreError
+
+                        try:
+                            save_pending(self.db)
+                        except (StoreError, sqlite3.Error) as exc:
+                            print(
+                                "SUPERVISOR: PRELAUNCH SYNC BLOCKED",
+                                type(exc).__name__,
+                                flush=True
+                            )
+                            break
+
+                        if self.db.execute(
+                            "SELECT COUNT(*) FROM jobs_pending"
+                        ).fetchone()[0]:
+                            break
+
+                        if not production_allowed(self.db, plan):
+                            break
+
+                        if cloud_profile():
+                            if not may_launch():
+                                memory_blocked = True
+                                break
+
+                            if self.active and (
+                                self.capture_guard is None
+                                or self.capture_guard.cooldown_remaining()
+                            ):
+                                break
+
+                            if self.active:
+                                if any(
+                                    proc.poll() is not None
+                                    for proc, _ in self.active.values()
+                                ):
+                                    break
+
+                                from capture_capacity import read
+                                if not read(db_path).get(
+                                    "estimate_positive"
+                                ):
+                                    break
 
                 job_id=plan['job_id'];out=Path(plan['output_dir']);out.mkdir(parents=True,exist_ok=True)
                 logpath=out/'supervisor.log'
@@ -361,7 +442,12 @@ class Supervisor:
                             job_id,
                             plan["stream_id"],
                             plan["channel"],
-                            self.reservation_owner
+                            self.reservation_owner,
+                            max_active=2 if (
+                                len(self.active)==1
+                                and getattr(self,"parallel_ready",False)
+                                and cloud_profile()
+                            ) else 1
                         ):
                             raise StoreError(
                                 "Stream already reserved"

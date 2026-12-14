@@ -163,10 +163,19 @@ def queue_production(db, supervisor, result):
         return 0
 
     # No new recording may race the archive thread or pending sync.
-    if supervisor.archive_busy or supervisor.active:
+    if supervisor.archive_busy:
         return 0
-    created = enqueue_production(db, channels)
-    if created:
+    parallel = (
+        supervisor.max_workers >= 2
+        and len(supervisor.active) == 1
+        and supervisor.parallel_ready
+    )
+    if supervisor.active and not parallel:
+        return 0
+    created = enqueue_production(
+        db, channels, max_active=2 if parallel else 1
+    )
+    if created or supervisor.active:
         return created
     try:
         return enqueue_followup(db, channels)
@@ -305,7 +314,7 @@ def main():
                 else:
                     set_enabled(db, True)
                     print("PRODUCTION: ENABLED", flush=True)
-                print("PRODUCTION: v60.7.7a PILOT production_mode=1 capture_archive_guarded=1 recording_limit_min=30 worker_timeout_s=2700 workers=1 sequential_cycles=1 dashboard_recovery=1 low_memory_profile=1 job_diagnostics=1 shared_production_slot=1 maintenance=1 process_state_check=1 production_early_guard=1 staged_export=1 highlight_spool=1 highlight_archive=1 staged_worker=1 staged_worker_auto=1 idle_only=1 capacity_probe=1 parallel_reservation_staged=1 shared_capture_guard=1 bounded_segment_index=1 coverage_observations=1 parallel_enabled=0", flush=True)
+                print("PRODUCTION: v60.8.1k PARALLEL PILOT production_mode=1 capture_archive_guarded=1 recording_limit_min=30 worker_timeout_s=2700 workers_configurable=1 sequential_cycles=1 dashboard_recovery=1 low_memory_profile=1 job_diagnostics=1 shared_production_slot=1 maintenance=1 process_state_check=1 production_early_guard=1 staged_export=1 highlight_spool=1 highlight_archive=1 staged_worker=1 staged_worker_auto=1 idle_only=1 capacity_probe=1 parallel_reservation_staged=1 shared_capture_guard=1 bounded_segment_index=1 coverage_observations=1 parallel_capacity_gated=1", flush=True)
 
         recovery_pending = bool(args.persistent_history and args.execute and active)
         recovery_uncertain = False
@@ -331,6 +340,32 @@ def main():
                 )
 
                 maintenance.before(supervisor,recovery_pending)
+                supervisor.parallel_ready = False
+                supervisor.parallel_key = None
+
+                if (
+                    capacity is not None
+                    and supervisor.max_workers >= 2
+                    and len(supervisor.active) == 1
+                    and not recovery_pending
+                    and not maintenance.blocked
+                    and not supervisor.archive_busy
+                ):
+                    try:
+                        check = capacity.tick(
+                            db,args.db,supervisor,diagnostics,
+                            maintenance,recovery_pending,False
+                        )
+                        if check.get("estimate_positive") is True:
+                            supervisor.parallel_ready = True
+                            supervisor.parallel_key = capacity.key
+                    except Exception as exc:
+                        capacity.reset()
+                        log.warning(
+                            "Parallel admission blocked: %s",
+                            type(exc).__name__
+                        )
+
                 result=cycle(db,supervisor,demo_file=args.demo_file,poll=do_poll,upload=False)
                 if maintenance.enabled:
                     maintenance.remember(supervisor)  # before queueing or archival

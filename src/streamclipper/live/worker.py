@@ -91,6 +91,18 @@ class Worker:
                     except (OSError, ValueError, TypeError, KeyError) as exc:
                         spool_error = True
                         print("HIGHLIGHT: LOCAL SAVE FAILED", type(exc).__name__, flush=True)
+                if spool and identity and self.render:
+                    if moment.cancelled:
+                        return None
+                    if saved_window is not None:
+                        moment.started = True
+                        moment.done = True
+                        self.production_deferred += 1
+                        print("HIGHLIGHT: RAW ONLY; rendering deferred", flush=True)
+                        return None
+                    self.failed += 1
+                    print("HIGHLIGHT: RAW SAVE FAILED", flush=True)
+                    return None
                 self.production_waiting = 1
                 try:
                     with ProductionSlot().acquire(moment.clip.get("score", 0), lambda: moment.cancelled) as granted:

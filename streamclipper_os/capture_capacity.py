@@ -32,7 +32,7 @@ LABELS={
     'cpu_pressure':'CPU-Reserve für zweite Aufnahme nicht ausreichend',
     'oom_seen':'OOM-Ereignis seit Instanzstart',
     'collecting':'Stabile Messreihe wird aufgebaut (5 Minuten)',
-    'estimate_positive':'Ressourcen-Vorprüfung positiv; Parallelstart bleibt gesperrt',
+    'estimate_positive':'Ressourcen-Vorprüfung positiv; Supervisor entscheidet',
     'unavailable':'Kapazitätsprüfung nicht verfügbar',
 }
 
@@ -70,7 +70,7 @@ class Probe:
 
     def observe(self,*,now,key,active,blocked,busy,metrics,progress):
         m=metrics or {}; p=progress or {}
-        out={'at':now,'configured_workers':1,'active':active,'second_worker_enabled':False,
+        out={'at':now,'pilot_worker_limit':2,'active':active,'second_worker_enabled':False,
              'sample_count':0,'observed_s':0,'reserve_bytes':RESERVE,'estimate_positive':False}
         def stop(reason):
             self.reset();out['reason']=reason;return out
@@ -154,9 +154,10 @@ def form(db_path,state):
     observed=d.get('observed_s'); span=f'{int(observed)} / 300 Sek.' if number(observed) else '–'
     return ('<section><h2>Parallelaufnahme – Kapazitätsprüfung</h2>'
             '<p><b>'+escape(LABELS.get(reason,LABELS['unavailable']))+'</b></p>'
-            '<p>Produktives Limit: 1 Aufnahme. Mehrfachreservierung vorbereitet; zweite Aufnahme noch nicht freigegeben.</p>'
+            '<p>Pilotbetrieb: maximal 2 Aufnahmen mit automatischer Ressourcenfreigabe.</p>'
+            '<p>Aktive Aufnahmen: '+str(d.get('active',0) if d else '–')+' / 2</p>'
             '<p>Messfenster: '+span+' | Zusatzreserve (Schätzung): 180 MiB</p>'
-            '<p>RAM-Schutz: '+(str(int(d['guard_cooldown_s']))+' Sek. Zusatzstart-Sperre' if number(d.get('guard_cooldown_s')) and d['guard_cooldown_s'] else 'Zusatzstart weiterhin nicht freigegeben')+'</p>'
+            '<p>RAM-Schutz: '+(str(int(d['guard_cooldown_s']))+' Sek. Zusatzstart-Sperre' if number(d.get('guard_cooldown_s')) and d['guard_cooldown_s'] else 'Keine aktive RAM-Wiederanlaufsperre')+'</p>'
             '<p>RAM-Spitze im Messfenster: '+mb('raw_peak_bytes')+' | Arbeitssatz-Spitze: '+mb('working_peak_bytes')+'</p>'
             '<p>CPU-Stichprobenmittel (Anteil am Limit): '+percent('cpu_mean_percent')+' | Momentan: '+percent('cpu_percent')+'</p>'
             '<p>Vorprüfung, kein Nachweis für zwei gleichzeitig laufende Streams.</p></section>').encode('utf-8')
