@@ -175,10 +175,10 @@ def queue_production(db, supervisor, result):
     created = enqueue_production(
         db, channels, max_active=2 if parallel else 1
     )
-    if created or supervisor.active:
+    if created:
         return created
     try:
-        return enqueue_followup(db, channels)
+        return enqueue_followup(db, channels, max_active=2 if parallel else 1, owner=supervisor.reservation_owner if parallel else None)
     except (StoreError, sqlite3.Error) as exc:
         # Remote UPDATE may have succeeded before a connection failed. Fail closed.
         supervisor.execute = False

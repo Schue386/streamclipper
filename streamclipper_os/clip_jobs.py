@@ -239,7 +239,7 @@ def enqueue_production(db, authorized_channels, max_active=1):
         return cursor.rowcount
 
 
-def enqueue_followup(db, authorized_channels):
+def enqueue_followup(db, authorized_channels, max_active=1, owner=None):
     """Resume a completed stream session only after remote atomic requeue."""
     import re
     from streamer_status import resolve
@@ -251,7 +251,11 @@ def enqueue_followup(db, authorized_channels):
     if not allowed:
         return 0
     # The caller runs only on a fresh successful poll with all pending data saved.
-    if db.execute("SELECT 1 FROM clip_jobs WHERE status IN ('queued','running') LIMIT 1").fetchone():
+    if max_active not in (1, 2):
+        raise ValueError("Invalid production capacity")
+    if max_active == 2 and not owner:
+        raise ValueError("Missing reservation owner")
+    if db.execute("SELECT COUNT(*) FROM clip_jobs WHERE status IN ('queued','running')").fetchone()[0] >= max_active:
         return 0
     rows = db.execute("""
         SELECT j.id,j.stream_id,j.channel,j.attempts,s.last_seen_at,p.status,p.checked_at
@@ -276,7 +280,9 @@ def enqueue_followup(db, authorized_channels):
             continue
         if resolve(status,checked,180) != "live" or resolve("live",last_seen,180) != "live":
             continue
-        if not requeue_completed(jid,sid,channel,attempt):
+        if db.execute("SELECT 1 FROM clip_jobs WHERE channel=? AND status IN ('queued','running')", (channel,)).fetchone():
+            continue
+        if not requeue_completed(jid,sid,channel,attempt,max_active=max_active,owner=owner):
             # Remote and local state may differ, never overwrite blindly.
             continue
         with db:
