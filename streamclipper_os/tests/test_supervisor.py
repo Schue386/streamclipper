@@ -226,6 +226,8 @@ class ParallelLaunchTests(unittest.TestCase):
             with (
                 patch.object(supervisor,"cloud_profile",return_value=True),
                 patch.object(supervisor,"may_launch",return_value=True),
+                patch.object(supervisor.local_storage,"state",side_effect=lambda **kw: {
+                    "level":"normal","used_bytes":0,"local_pending":0}),
                 patch.object(supervisor,"production_allowed",return_value=True),
                 patch.object(supervisor,"CaptureGuard",return_value=guard),
                 patch.object(Supervisor,"enforce_source_rights",return_value=(True,[])),
@@ -249,6 +251,12 @@ class ParallelLaunchTests(unittest.TestCase):
 
                 save_pending(db)
                 sup.parallel_ready = True
+                # A positive capacity estimate must never override local storage pressure.
+                with patch.object(supervisor.local_storage, "state", return_value={
+                    "level":"blocked","used_bytes":1_200_000_000,"local_pending":6}):
+                    blocked = sup.tick()
+                    self.assertTrue(blocked["storage_blocked"])
+                    self.assertEqual(len(processes),1)
                 print("DEBUG JOBS:", db.execute(
                     "SELECT id,channel,status,attempts FROM clip_jobs"
                 ).fetchall())

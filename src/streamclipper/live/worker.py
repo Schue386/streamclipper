@@ -62,6 +62,7 @@ class Worker:
         self.production_deferred = 0
         # Atomic snapshot: accumulated stops, unavailable samples, peak, active guard.
         self.production_guard_state = (0, 0, 0, None)
+        self._retain_windows = set()  # a failed job must win over any successful shared reference
         self._win_refs = {}  # window file -> jobs queued on it (a replaced moment can share the file name)
 
     def submit(self, moment, window: Path, t0: float, t1: float, payoff_wall: float):
@@ -155,7 +156,11 @@ class Worker:
                     (root / f".error-{identity['job_id']}-{identity['attempt']}").touch()
                 except OSError:
                     print("HIGHLIGHT: ERROR MARKER UNAVAILABLE", flush=True)
-            self._release_window(window, self._last_plan, self._last_ok or moment.cancelled)
+            # A successfully committed spool entry owns its independent source copy.
+            # Do not keep a second copy in the cycle directory. On any failed
+            # spool write retain the original window exactly as before.
+            self._release_window(window, self._last_plan,
+                                 self._last_ok or moment.cancelled or saved_window is not None)
 
     def _release_window(self, window: Path, plan: dict, drop: bool):
         """
@@ -167,11 +172,15 @@ class Worker:
         """
         key = str(Path(window).resolve())
         with self.lock:
+            if not drop:
+                self._retain_windows.add(key)
             left = self._win_refs.get(key, 1) - 1
             if left > 0:
                 self._win_refs[key] = left
                 return
             self._win_refs.pop(key, None)
+            drop = key not in self._retain_windows
+            self._retain_windows.discard(key)
         if not drop:
             return
         wdir = (self.out / "windows").resolve()

@@ -15,6 +15,7 @@ from streamclipper.live.chat import LiveChat
 from streamclipper.live.engine import Engine, LiveASR
 from streamclipper.live.ingest import Ingest, channel_name, resolve_source
 from streamclipper.live.ring import Ring
+from streamclipper.live import local_storage
 from streamclipper.live.worker import Worker
 from streamclipper.options import OPT_CHOICES, pace_min_pause, resolve_options
 from streamclipper.state import write_json_atomic
@@ -61,6 +62,10 @@ class LiveRun:
         self.progress_phase = "starting"
         self.progress_written = 0.0
         self.last_analysis_at = None
+        self.storage_protected = bool(local_storage.cloud_capture() and
+                                      getattr(worker, "doc_info", {}).get("highlight_spool"))
+        self.next_storage_check = 0.0
+        self.storage_stop = False
 
     def write_progress(self, phase=None, force=False):
         """Best-effort telemetry only; never stop a live run because diagnostics fail."""
@@ -170,6 +175,17 @@ class LiveRun:
 
     def _loop(self):
         while True:
+            if self.storage_protected and not self.stopping and time.monotonic() >= self.next_storage_check:
+                self.next_storage_check = time.monotonic() + 5.0
+                snapshot = local_storage.state()
+                if snapshot["level"] in ("critical", "unknown"):
+                    # Stop ingest, not the worker. Finish analysis and pending
+                    # spool writes through the existing normal drain path.
+                    self.storage_stop = True
+                    self.stopping = True
+                    print("STORAGE: CAPTURE DRAIN", json.dumps(snapshot), flush=True)
+                    self.write_progress("stopping", force=True)
+                    self.ingest.stop()
             n = self.process_new()
             if self.ingest.finished.is_set():
                 if n or self.process_new():
@@ -190,6 +206,15 @@ class LiveRun:
         if self.chat is not None:
             self.chat.stop()
         self.worker.shutdown()
+        # At a normal drained end, all selected windows are already exported
+        # and the worker has finished. Remove only indexed, analyzed segments.
+        # Preserve unprocessed media and all failed highlight windows.
+        if (self.storage_protected and self.ingest.finished.is_set()
+                and self.done_segs == self.ring.total_segments):
+            try:
+                self.ring.prune(keep_s=0, analyzed=self.done_segs)
+            except OSError as exc:
+                print("STORAGE: BUFFER CLEANUP DEFERRED", type(exc).__name__, flush=True)
         lat = [x["latency_s"] for x in self.worker.extra]
         summary = {
             "buffered_s": round(self.ring.end, 1),
@@ -202,6 +227,7 @@ class LiveRun:
             "disk_gb": round(self.check_disk(), 2),
             "reconnects": self.ingest.reconnects,
             "end_reason": self.ingest.end_reason,
+            "storage_drain": self.storage_stop,
             "chat_messages": self.chat.count if self.chat is not None else 0,
             "clips": len(self.worker.clips),
             "judged_moments": len(self.engine.judged),

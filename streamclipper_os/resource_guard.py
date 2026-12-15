@@ -141,6 +141,8 @@ def start_metrics(db_path, production):
         threading.Thread(target=writer, daemon=True, name='resource-event-writer').start()
     def monitor():
         last, last_level, peak, last_log = None, None, 0, 0.0
+        local_disk = {}
+        next_disk = 0.0
         while True:
             s = sample()
             work = s['working_bytes']
@@ -156,6 +158,12 @@ def start_metrics(db_path, production):
                     s['cpu_percent_quota'] = round(100 * delta / (elapsed*1e6*s['cpu_quota']), 1)
             try:
                 s['disk_free_bytes'] = shutil.disk_usage('/tmp').free
+                if production and cloud_profile():
+                    if time.monotonic() >= next_disk:
+                        from streamclipper.live.local_storage import state
+                        local_disk = state(spool=str(db_path) + '.highlights')
+                        next_disk = time.monotonic() + 10.0
+                    s['local_storage'] = local_disk
                 path = metric_path(db_path)
                 tmp = path.with_suffix('.tmp')
                 tmp.write_text(json.dumps(s), encoding='utf-8')
@@ -216,6 +224,9 @@ def display(db_path):
              'critical':'kritisch', 'unknown':'unbekannt'}
     return ('RAM '+mb('current_bytes')+' / '+mb('limit_bytes')+
             ' | Arbeitssatz '+mb('working_bytes')+' | Arbeitssatz-Peak '+mb('working_peak_bytes')+' | RAM-Peak '+mb('kernel_peak_bytes')+
-            ' | CPU '+cpu+' | Frei '+mb('disk_free_bytes')+
+            ' | CPU '+cpu+' | Dateisystem frei '+mb('disk_free_bytes')+
+            (' | Lokale Dateien: '+str(round(s['local_storage']['used_bytes']/1e6,1))+' MB'
+             if isinstance(s.get('local_storage',{}).get('used_bytes'),int) else '')+
+            (' | Speicherschutz: '+s['local_storage']['level'] if s.get('local_storage') else '')+
             ' | RAM-Schutz: '+names.get(s.get('level'),'unbekannt')+
             (' (Messwert nicht aktuell)' if s.get('stale') else ''))

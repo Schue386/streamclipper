@@ -20,6 +20,7 @@ from clip_importer import import_completed
 from control import enabled as control_enabled
 from resource_guard import cloud_profile, may_launch
 from capture_guard import CaptureGuard, PRIMARY_ERROR
+from streamclipper.live import local_storage
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS worker_runs (
@@ -127,6 +128,7 @@ def read_live_result(output_dir):
         if any(k not in result or result[k] < 0 for k in required):
             return {'outcome': 'summary_incomplete', **result}
         reason = data.get('end_reason')
+        result['storage_drain'] = data.get('storage_drain') is True
         if reason == 'stopped':
             result['end_kind'] = 'stop_requested'
         elif reason == 'the stream is offline':
@@ -169,6 +171,7 @@ class Supervisor:
         self.persistent_jobs = False
         self.archive_busy = False
         self.maintenance_blocked = False
+        self.local_storage_blocked = False
         initialize(db)
 
     def stop_recording(self, proc):
@@ -329,6 +332,13 @@ class Supervisor:
                 storage_blocked=shutil.disk_usage(self.output_root).free < int(os.environ["STREAMCLIPPER_MIN_FREE_GIB"])*1024**3
             except (OSError,ValueError):
                 storage_blocked=True
+        disk = None
+        if self.persistent_jobs and cloud_profile():
+            db_path = self.db.execute("PRAGMA database_list").fetchone()[2]
+            disk = local_storage.state(spool=db_path + ".highlights") if db_path else {
+                "level": "unknown", "used_bytes": None, "local_pending": None}
+            self.local_storage_blocked = not local_storage.may_start(disk, self.local_storage_blocked)
+            storage_blocked = storage_blocked or self.local_storage_blocked
         if (
             self.execute
             and control_enabled(self.db)
@@ -561,7 +571,7 @@ class Supervisor:
                         self.capture_guard = CaptureGuard()
                     self.capture_guard.register(proc, job_id)
                 launched.append(job_id)
-        return {'enabled':control_enabled(self.db),'active':len(self.active),'launched':launched,'finished':stopped+completed,'imports':imported,'storage_blocked':storage_blocked,'memory_blocked':memory_blocked}
+        return {'enabled':control_enabled(self.db),'active':len(self.active),'launched':launched,'finished':stopped+completed,'imports':imported,'storage_blocked':storage_blocked,'memory_blocked':memory_blocked,'local_storage':disk}
 
     def shutdown(self):
         """Graceful shutdown; do not abandon live children without recording status."""

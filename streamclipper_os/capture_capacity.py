@@ -23,6 +23,7 @@ LABELS={
     'paused':'Wartung, Wiederherstellung oder Aufnahme gesperrt',
     'not_one_worker':'Genau eine bestätigte Aufnahme erforderlich',
     'background_busy':'Archivierung oder Produktion aktiv',
+    'storage_pressure':'Lokaler Speicher oder Highlight-Rückstau: Zusatzstart gesperrt',
     'guard_cooldown':'RAM-Schutz: Zusatzstart vorübergehend gesperrt',
     'metrics_missing':'RAM-/CPU-Messung fehlt oder ist veraltet',
     'progress_missing':'Aufnahmefortschritt fehlt oder ist veraltet',
@@ -139,6 +140,10 @@ class Probe:
         if cooldown:
             self.reset()
             out.update(reason='guard_cooldown' if not blocked else 'paused',
+                       estimate_positive=False,observed_s=0,sample_count=0)
+        if getattr(supervisor, 'local_storage_blocked', False) is True:
+            self.reset()
+            out.update(reason='paused' if blocked else 'storage_pressure',
                        estimate_positive=False,observed_s=0,sample_count=0)
         out['guard_cooldown_s']=cooldown
         path=cache_path(db_path);tmp=path.with_suffix('.tmp')

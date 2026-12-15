@@ -69,6 +69,15 @@ def enqueue(root, identity, clip, window, t0, t1, opts):
     if not 0<size<=MAX_BYTES or not math.isfinite(t0) or not math.isfinite(t1) or not 0<=t0<t1:
         raise ValueError('Highlight exceeds spool limits')
     root.mkdir(mode=0o700,parents=True,exist_ok=True)
+    if os.name == 'posix':
+        import fcntl
+        with (root / '.enqueue.lock').open('ab') as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            return _enqueue_locked(root, identity, clip, window, t0, t1, opts, size)
+    return _enqueue_locked(root, identity, clip, window, t0, t1, opts, size)
+
+
+def _enqueue_locked(root, identity, clip, window, t0, t1, opts, size):
     if len(entries(root))>=MAX_ITEMS or shutil.disk_usage(root).free<size+64*1024**2:
         raise ValueError('Highlight spool full')
     stage=Path(tempfile.mkdtemp(prefix='.incoming-',dir=root))
