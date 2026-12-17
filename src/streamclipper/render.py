@@ -469,6 +469,7 @@ def render_plan_mp4(plan: dict, out_mp4: Path) -> Path:
     tail, alab = mix_tail(labels, mix, p1_bgm_idx)
     p1_all_inputs = p1_inputs + sfx_inputs + bgm_inputs
 
+    reuse_audio = False
     if has_audio and render_low_memory_worker():
         cache = rdir / "audio_mix_cache.wav"
         graph = rdir / "audio_mix_cache.txt"
@@ -494,6 +495,7 @@ def render_plan_mp4(plan: dict, out_mp4: Path) -> Path:
         )
         p1_all_inputs = ["-i", str(cache.resolve())]
         ag, tail, alab = [], [], "[0:a]"
+        reuse_audio = kit is None
         print("PRODUCTION: Audio mix ready", flush=True)
 
     # Loudness: measure the mix, then gain (+ compressor stage) + limiter, re-measured until within
@@ -608,24 +610,33 @@ def render_plan_mp4(plan: dict, out_mp4: Path) -> Path:
             g.append(f"[mv{i}]trim=start_frame={a}:end_frame={a + s['n']},setpts=PTS-STARTPTS{zf}[m{i}]")
             if stacked:
                 g.append(f"[ov{i}]trim=start_frame={a}:end_frame={a + s['n']},setpts=PTS-STARTPTS[o{i}]")
-    ag, labels, mix = _audio_graph(lanes, segs, main_idx, has_audio, sfx, n_in, enh)
-    g += ag
-    cat_in = "".join(f"[m{i}]" + (f"[o{i}]" if stacked else "") + labels[i] for i in range(len(segs)))
+    if not reuse_audio:
+        ag, labels, mix = _audio_graph(lanes, segs, main_idx, has_audio, sfx, n_in, enh)
+        g += ag
+    cat_in = "".join(f"[m{i}]" + (f"[o{i}]" if stacked else "") + ("" if reuse_audio else labels[i]) for i in range(len(segs)))
     zp = zoom_plan_for(plan) if eff["zoom"] != "off" else None
     z_main = perspective_filter(zp["main"], fps) if zp else ""
     z_ov = perspective_filter(zp["overlay"], fps) if zp and stacked else ""
     m_lab, o_lab = ("[mcat0]" if z_main else "[mcat]"), ("[ocat0]" if z_ov else "[ocat]")
     g.append(
-        f"{cat_in}concat=n={len(segs)}:v={2 if stacked else 1}:a=1"
-        + (f"{m_lab}{o_lab}[acat]" if stacked else f"{m_lab}[acat]")
+        f"{cat_in}concat=n={len(segs)}:v={2 if stacked else 1}:a={0 if reuse_audio else 1}"
+        + (f"{m_lab}{o_lab}" if stacked else m_lab)
+        + ("" if reuse_audio else "[acat]")
     )
     if z_main:
         g.append(f"[mcat0]{z_main}[mcat]")
     if z_ov:
         g.append(f"[ocat0]{z_ov}[ocat]")
     p2_bgm_idx = (n_in + len(sfx)) if bgm_src else None
-    mix_extra, alab = _finish_audio_mix("[acat]", mix, bleeps, p2_bgm_idx, bgm_vol, total)
-    g += mix_extra
+    if reuse_audio:
+        inputs += ["-i", str(cache.resolve())]
+        alab = f"[{n_in}:a]"
+        sfx_inputs = []
+        bgm_inputs = []
+        print("PRODUCTION: Reusing prepared audio mix", flush=True)
+    else:
+        mix_extra, alab = _finish_audio_mix("[acat]", mix, bleeps, p2_bgm_idx, bgm_vol, total)
+        g += mix_extra
     intro_n, outro_n = (int(round(s * fps)) for s in card_seconds(kit))
     cards = bool(intro_n or outro_n)
     g.append(f"{alab}{ln2}" + ("[abody]" if cards else "[aout]"))
