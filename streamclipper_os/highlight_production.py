@@ -139,6 +139,11 @@ def check_output(entry,out,inspect=None):
     if type(r['size']) is not int or not 0<r['size']<=queue.MAX_BYTES or target.stat().st_size!=r['size'] or queue.digest(target)!=r['sha256']: raise ValueError('Output integrity failed')
     review=inspect(target)
     if review.get('status')!='passed' or review.get('sha256')!=r['sha256'] or review.get('size')!=r['size']: raise ValueError('Catalog quality check failed')
+    if 'editorial_review' in r:
+        verdict = r['editorial_review']
+        if verdict not in ('PASS','INTRO','REVIEW_AUDIO','REVIEW_CONTEXT'):
+            raise ValueError('Invalid editorial review')
+        review['reason'] = 'INTERNAL_REVIEW: '+verdict+'; ASR deferred; '+review['reason']
     return target,r,review
 
 
@@ -147,10 +152,13 @@ def render_verified(entry,work,*,timeout=1800):
     queue.load(entry)
     work=Path(work).resolve(); work.mkdir(mode=0o700,parents=True,exist_ok=False)
     out=work/'result'
-    code=run_process([sys.executable,'-m','streamclipper.live.queued_render',str(Path(entry).resolve()),str(out)],work/'worker.log',timeout)
+    code=run_process([sys.executable,'-m','streamclipper.live.queued_render',str(Path(entry).resolve()),str(out),'--internal-review'],work/'worker.log',timeout)
     if code!=0:
         raise ProductionFailure(f'render_exit_{code}')
-    return check_output(entry,out)
+    target,receipt,review = check_output(entry,out)
+    if not review['reason'].startswith('INTERNAL_REVIEW: '):
+        raise ValueError('Internal review marker missing')
+    return target,receipt,review
 
 
 def prepare_and_render(id,work,*,execute=None,decode=None,storage=None,renderer=render_verified):

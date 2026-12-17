@@ -32,13 +32,28 @@ def run(*args):
         )
         return result.stdout
     except subprocess.CalledProcessError as exc:
+        message = (exc.stderr or '').lower()
+        reason = "TRANSFER_ERROR"
+        for label, terms in (
+            ("QUOTA", ("quota exceeded", "over quota", "bandwidth limit")),
+            ("NOT_FOUND", ("not found", "object not found", "no such file")),
+            ("RATE_LIMIT", ("too many requests", "rate limit")),
+            ("AUTH", ("unauthorized", "authentication failed", "forbidden")),
+            ("NETWORK", ("timeout", "timed out", "connection refused", "network unreachable", "connection reset")),
+            ("TRANSFER_LIMIT", ("max transfer", "max-transfer")),
+        ):
+            if any(term in message for term in terms):
+                reason = label
+                break
         print(
             "STORAGE: COMMAND FAILED",
             args[0],
-            "EXIT", exc.returncode,
+            "EXIT", exc.returncode, reason,
             flush=True
         )
-        raise StorageError("Transfer command failed") from None
+        error = StorageError("Transfer command failed")
+        error.storage_code = f"RCLONE_{reason}_EXIT_{exc.returncode}"
+        raise error from None
     except (OSError, subprocess.SubprocessError) as exc:
         raise StorageError(type(exc).__name__) from None
 

@@ -102,9 +102,11 @@ def approve_rights(db:sqlite3.Connection,clip_id:str,note:str)->None:
     if len(note.strip()) < 12:
         raise ValueError('Provide a meaningful rights/permission note (>=12 characters)')
     with db:
-        row=db.execute('SELECT quality_status FROM clip_review WHERE clip_id=?',(clip_id,)).fetchone()
+        row=db.execute('SELECT quality_status,quality_reason FROM clip_review WHERE clip_id=?',(clip_id,)).fetchone()
         if not row or row[0]!='passed':
             raise ValueError('Clip must pass the technical review first')
+        if row[1].startswith('INTERNAL_REVIEW: '):
+            raise ValueError('Internal review clip: publication blocked')
         db.execute('UPDATE clip_review SET rights_approved=1,rights_note=?,reviewed_at=? WHERE clip_id=?',
                    (note.strip(),now(),clip_id))
 
@@ -113,11 +115,11 @@ def queue_upload(db:sqlite3.Connection,clip_id:str,destination:str)->dict:
     if destination not in ('youtube','tiktok'):
         raise ValueError('Unsupported destination')
     with db:
-        row=db.execute("""SELECT r.quality_status,r.rights_approved,c.file_path,r.file_sha256
+        row=db.execute("""SELECT r.quality_status,r.rights_approved,c.file_path,r.file_sha256,r.quality_reason
           FROM clip_review r JOIN clips c ON c.clip_id=r.clip_id WHERE r.clip_id=?""",(clip_id,)).fetchone()
         if not row:
             raise ValueError('Unknown clip')
-        quality,rights,path,sha=row
+        quality,rights,path,sha,reason=row
         # Recheck file integrity before approving the queue entry.
         file_ok=False
         try:
@@ -128,7 +130,7 @@ def queue_upload(db:sqlite3.Connection,clip_id:str,destination:str)->dict:
             file_ok=digest==sha
         except OSError:
             pass
-        status='ready' if quality=='passed' and rights and file_ok else 'blocked'
+        status='ready' if quality=='passed' and rights and file_ok and not reason.startswith('INTERNAL_REVIEW: ') else 'blocked'
         db.execute("""INSERT INTO upload_queue(clip_id,destination,status,created_at,updated_at)
           VALUES(?,?,?,?,?) ON CONFLICT(clip_id,destination) DO UPDATE SET
           status=CASE WHEN upload_queue.status='uploaded' THEN 'uploaded' ELSE excluded.status END,

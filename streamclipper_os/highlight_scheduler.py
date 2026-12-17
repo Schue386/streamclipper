@@ -35,9 +35,16 @@ RIGHTS_Q = '''EXISTS(SELECT 1 FROM clip_jobs j JOIN streamers s ON s.platform=j.
 IDLE = '''NOT EXISTS(SELECT 1 FROM clip_jobs WHERE status IN ('queued','running'))
  AND NOT EXISTS(SELECT 1 FROM job_reservations r LEFT JOIN clip_jobs j ON j.platform=r.platform AND j.stream_id=r.stream_id
  WHERE j.id IS NULL OR j.status NOT IN ('completed','failed'))'''
+PILOT = "CREATE TABLE IF NOT EXISTS highlight_review_pilot_v1 (id TEXT PRIMARY KEY)"
+PILOT_SEED = """INSERT OR IGNORE INTO highlight_review_pilot_v1(id)
+ SELECT q.id FROM highlight_queue_v1 q
+ WHERE q.status='pending' AND NOT EXISTS(SELECT 1 FROM highlight_review_pilot_v1)
+ AND NOT EXISTS(SELECT 1 FROM highlight_attempts_v1 a WHERE a.id=q.id)
+ AND NOT EXISTS(SELECT 1 FROM editorial_hold_v1 e WHERE e.id=q.id)
+ AND """+RIGHTS_Q+""" ORDER BY q.verified_at DESC,q.id LIMIT 5"""
 CLAIM = '''INSERT INTO highlight_attempts_v1(id,owner,attempts,state,retry_at,error)
  SELECT q.id,?,1,'running',0,'' FROM highlight_queue_v1 q LEFT JOIN highlight_attempts_v1 a ON a.id=q.id
- WHERE q.status='pending' AND NOT EXISTS(SELECT 1 FROM editorial_hold_v1 e WHERE e.id=q.id) AND (a.id IS NULL OR (a.state='retry' AND a.retry_at<=? AND a.attempts<3))
+ WHERE q.status='pending' AND NOT EXISTS(SELECT 1 FROM editorial_hold_v1 e WHERE e.id=q.id) AND a.id IS NULL AND EXISTS(SELECT 1 FROM highlight_review_pilot_v1 p WHERE p.id=q.id)
  AND NOT EXISTS(SELECT 1 FROM highlight_attempts_v1 WHERE state='running') AND EXISTS(SELECT 1 FROM maintenance_v1 WHERE id=1 AND (paused=0 OR (paused=1 AND EXISTS(SELECT 1 FROM production_mode_v1 WHERE id=1 AND enabled=1)))) AND '''+IDLE+' AND '+RIGHTS_Q+'''
  ORDER BY q.verified_at,q.id LIMIT 1
  ON CONFLICT(id) DO UPDATE SET owner=excluded.owner,attempts=highlight_attempts_v1.attempts+1,
@@ -85,12 +92,12 @@ RELEASE = """CREATE TRIGGER IF NOT EXISTS editorial_release_v1
 def prepare(execute):
     from maintenance import MODE_SCHEMA, MODE_INIT
     execute([(MODE_SCHEMA,()),(MODE_INIT,())])
-    execute([(sql,()) for sql in (QUEUE_SCHEMA,CLAIMS,HOLD,RELEASE,UNIQUE,RESULTS,RECORD_GUARD,COMMIT,FAIL_TRIGGER)])
+    execute([(sql,()) for sql in (QUEUE_SCHEMA,CLAIMS,HOLD,PILOT,RELEASE,UNIQUE,RESULTS,RECORD_GUARD,COMMIT,FAIL_TRIGGER)])
 
 
 def claim(execute,decode=row_values,clock=time.time):
     owner=uuid.uuid4().hex
-    rows=decode(execute([(CLAIM,(owner,int(clock())))])[0])
+    rows=decode(execute([(CLAIM,(owner,))])[0])
     if not rows:return None
     if len(rows)!=1 or not re.fullmatch(r'[a-f0-9]{64}',rows[0][0]) or rows[0][1] not in (1,2,3):raise ValueError('Invalid claim response')
     return rows[0][0],owner,rows[0][1]
@@ -171,8 +178,22 @@ def run_one(db_path,execute=None,decode=row_values,renderer=prepare_and_render,a
             s=memory_sample();return bool(s and s[1]<s[2]*180/512 and s[0]<s[2]*400/512)
     prepare(execute)
     if not budget():return 'memory_wait'
+    execute([(PILOT_SEED,())])
     token=claim(execute,decode)
-    if token is None:return 'idle_or_reserved'
+    if token is None:
+        remaining=decode(execute([("""SELECT COUNT(*) FROM highlight_review_pilot_v1 p
+            JOIN highlight_queue_v1 q ON q.id=p.id WHERE q.status='pending'
+            AND NOT EXISTS(SELECT 1 FROM highlight_attempts_v1 a WHERE a.id=p.id)
+            AND """+RIGHTS_Q,())])[0])
+        running=decode(execute([("SELECT COUNT(*) FROM highlight_attempts_v1 WHERE state='running'",())])[0])
+        if remaining==[(0,)] and running==[(0,)]:
+            from maintenance import path, write_file
+            try:
+                write_file(path(db_path,'request'),dict(action='stop_production',at=time.time()),exclusive=True)
+            except FileExistsError:
+                pass
+            print('HIGHLIGHT: INTERNAL REVIEW PILOT FINISHED',flush=True)
+        return 'idle_or_reserved'
     hid,owner,_=token
     # Only errors before the atomic commit are eligible for a bounded retry;
     # unknown process termination or an uncertain commit leaves the claim held.
@@ -197,6 +218,8 @@ def run_one(db_path,execute=None,decode=row_values,renderer=prepare_and_render,a
             cleanup=True  # verified worker exit or failure before launch; raw window remains in MEGA
             elapsed=round(time.monotonic()-started,1)
             detail=getattr(exc,'production_code','')
+            if type(exc).__name__=='StorageError':
+                detail=getattr(exc,'storage_code','STORAGE_ERROR')
             error=f'{phase}:{type(exc).__name__}:{detail}:elapsed={elapsed}s'
             if detail == "render_exit_45" and phase == "restore_render_review":
                 from maintenance import path, write_file
@@ -242,7 +265,7 @@ def run_one(db_path,execute=None,decode=row_values,renderer=prepare_and_render,a
             return failed(execute,token,error,decode)
         phase='commit'
         persist(execute,token,before,review,verified,decode)
-        print(f'HIGHLIGHT: COMPLETED {hid[:12]} elapsed={round(time.monotonic()-started,1)}s',flush=True)
+        print(f'HIGHLIGHT: COMPLETED {hid[:12]} {review["reason"]} elapsed={round(time.monotonic()-started,1)}s',flush=True)
         cleanup=True
         return 'completed'
     except Exception as exc:

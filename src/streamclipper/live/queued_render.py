@@ -25,6 +25,11 @@ def validate_window(m):
         raise ValueError('Unsupported window duration')
     if not isinstance(c,dict) or not all(number(c.get(k)) for k in ('start','end','peak','score')):
         raise ValueError('Invalid moment')
+    tolerance = 0.05
+    if t0-tolerance <= c['start'] < t0:
+        c['start'] = t0
+    if t1 < c['end'] <= t1+tolerance:
+        c['end'] = t1
     if not t0<=c['start']<=c['peak']<=c['end']<=t1:
         raise ValueError(
             f"Moment outside window: t0={t0:.6f} start={c['start']:.6f} "
@@ -34,6 +39,11 @@ def validate_window(m):
     if not isinstance(segs,list) or not 1<=len(segs)<=128:
         raise ValueError('Invalid segments')
     for s in segs:
+        if isinstance(s, dict):
+            if number(s.get('src_s')) and t0-tolerance <= s['src_s'] < t0:
+                s['src_s'] = t0
+            if number(s.get('src_e')) and t1 < s['src_e'] <= t1+tolerance:
+                s['src_e'] = t1
         if not isinstance(s,dict) or not all(number(s.get(k)) for k in ('src_s','src_e')) or not t0<=s['src_s']<s['src_e']<=t1:
             raise ValueError('Segment outside window')
     if not isinstance(c.get('hook_headline'),str) or len(c['hook_headline'])>2048:
@@ -142,7 +152,7 @@ def editorial_check(c):
     return "REVIEW_CONTEXT"
 
 
-def produce(entry, out, *, make=None, render=None, options=None, assets=None, shift=None, scope=None):
+def produce(entry, out, *, make=None, render=None, options=None, assets=None, shift=None, scope=None, internal_review=False):
     """Use the same plan/render/gate as the original live worker; never register a clip here."""
     from contextlib import nullcontext
     production_stage('VALIDATE_SOURCE')
@@ -153,7 +163,7 @@ def produce(entry, out, *, make=None, render=None, options=None, assets=None, sh
 
     import os, sys, subprocess
     model = os.getenv("ASR_MODEL_DIR")
-    if make is None and len(words_in_clip(c)) < 8:
+    if make is None and not internal_review and len(words_in_clip(c)) < 8:
         if not model or not (Path(model) / "model.bin").is_file():
             production_stage("ASR_MODEL_MISSING")
             raise SystemExit(45)
@@ -229,11 +239,14 @@ print(json.dumps([
             )
             raise SystemExit(45) from exc
 
+    verdict = "NOT_EVALUATED"
+    if internal_review:
+        production_stage("ASR_DEFERRED_INTERNAL_REVIEW")
     if make is None:
         production_stage(f"EDITORIAL_WORDS_{len(words_in_clip(c))}")
         verdict = editorial_check(c)
         production_stage("EDITORIAL_" + verdict)
-        if verdict != "PASS":
+        if verdict != "PASS" and not internal_review:
             raise SystemExit({
                 "INTRO":42,
                 "REVIEW_AUDIO":43,
@@ -277,6 +290,8 @@ print(json.dumps([
     if json.loads(gate.read_text(encoding='utf-8')).get('pass') is not True:
         raise ValueError('Gate evidence missing')
     receipt=dict(id=Path(entry).name,filename=target.name,sha256=queue.digest(target),size=target.stat().st_size)
+    if internal_review:
+        receipt['editorial_review'] = verdict
     if not 0<receipt['size']<=queue.MAX_BYTES: raise ValueError('Output outside archive limit')
     # The receipt is written last. No files are placed in the existing clip catalog scan.
     tmp=out/'receipt.tmp'; tmp.write_bytes(queue.canonical(receipt)); tmp.replace(out/'receipt.json')
@@ -286,7 +301,7 @@ print(json.dumps([
 
 def main():
     p=argparse.ArgumentParser(description='Render one verified window into private staging')
-    p.add_argument('entry'); p.add_argument('out'); args=p.parse_args()
+    p.add_argument('entry'); p.add_argument('out'); p.add_argument('--internal-review',action='store_true'); args=p.parse_args()
     from streamclipper.util import render_low_memory_worker, isolate_children
     from streamclipper.live.render_guard import Guard, production_scope
     from streamclipper.live.production import ProductionSlot
@@ -295,7 +310,7 @@ def main():
     guard=Guard(); guard.check()
     with ProductionSlot().acquire(0) as granted:
         if not granted: raise SystemExit('Production slot unavailable')
-        produce(args.entry,args.out,scope=production_scope(guard))
+        produce(args.entry,args.out,scope=production_scope(guard),internal_review=args.internal_review)
 
 def failure_detail(exc):
     import re
