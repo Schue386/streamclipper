@@ -146,6 +146,8 @@ def production_error_tail(tmp):
             r'^PRODUCTION (?:STAGE|DETAIL): ([A-Z0-9_]{1,64})',
             detail, re.MULTILINE)
         result = ['Last stage: ' + stages[-1]] if stages else []
+        counts = [x for x in stages if x.startswith(('ASR_WORDS_', 'EDITORIAL_WORDS_'))]
+        result.extend(counts[-2:])
         causes = re.findall(r'^WORKER_FAILURE: ([^\r\n]{1,480})\r?$', detail, re.MULTILINE)
         if causes:
             result.append("Cause: " + causes[-1])
@@ -196,6 +198,21 @@ def run_one(db_path,execute=None,decode=row_values,renderer=prepare_and_render,a
             elapsed=round(time.monotonic()-started,1)
             detail=getattr(exc,'production_code','')
             error=f'{phase}:{type(exc).__name__}:{detail}:elapsed={elapsed}s'
+            if detail == "render_exit_45" and phase == "restore_render_review":
+                from maintenance import path, write_file
+                error += ": " + production_error_tail(tmp)
+                print(f"HIGHLIGHT: ASR BLOCKED {hid[:12]} {error}", flush=True)
+                req = path(db_path, 'request')
+                try:
+                    write_file(req, dict(action='stop_production', at=time.time()), exclusive=True)
+                except FileExistsError:
+                    pass
+                sql = """UPDATE highlight_attempts_v1
+                    SET state='retry', attempts=MIN(attempts,2), retry_at=?,error=?
+                    WHERE id=? AND owner=? AND state='running' RETURNING state"""
+                if decode(execute([(sql,(int(time.time())+120,error,hid,owner))])[0]) != [('retry',)]:
+                    raise ValueError("ASR retry status uncertain")
+                return "retry"
             reason = {
                 "render_exit_42":"INTRO",
                 "render_exit_43":"REVIEW_AUDIO",
@@ -213,7 +230,8 @@ def run_one(db_path,execute=None,decode=row_values,renderer=prepare_and_render,a
                     raise ValueError("Editorial status uncertain")
 
                 print(
-                    f"HIGHLIGHT: FILTERED {hid[:12]} {reason}",
+                    f"HIGHLIGHT: FILTERED {hid[:12]} {reason} | "
+                    + production_error_tail(tmp),
                     flush=True
                 )
                 return "filtered"

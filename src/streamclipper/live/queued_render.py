@@ -26,7 +26,10 @@ def validate_window(m):
     if not isinstance(c,dict) or not all(number(c.get(k)) for k in ('start','end','peak','score')):
         raise ValueError('Invalid moment')
     if not t0<=c['start']<=c['peak']<=c['end']<=t1:
-        raise ValueError('Moment outside window')
+        raise ValueError(
+            f"Moment outside window: t0={t0:.6f} start={c['start']:.6f} "
+            f"peak={c['peak']:.6f} end={c['end']:.6f} t1={t1:.6f}"
+        )
     segs=c.get('segments')
     if not isinstance(segs,list) or not 1<=len(segs)<=128:
         raise ValueError('Invalid segments')
@@ -53,14 +56,22 @@ def pilot_options(saved):
 
 
 
+def words_in_clip(c):
+    return [
+        (w["s"], w["w"].strip().lower())
+        for w in c.get("words") or []
+        if isinstance(w, dict)
+        and type(w.get("s")) in (int, float)
+        and math.isfinite(w["s"])
+        and isinstance(w.get("w"), str) and w["w"].strip()
+        and c["start"] <= w["s"] < c["end"]
+    ]
+
+
 def editorial_check(c):
     import re
 
-    words = [
-        (w["s"], w["w"].lower())
-        for w in c.get("words") or []
-        if c["start"] <= w["s"] < c["end"]
-    ]
+    words = words_in_clip(c)
 
     if len(words) < 8:
         return "REVIEW_AUDIO"
@@ -142,7 +153,10 @@ def produce(entry, out, *, make=None, render=None, options=None, assets=None, sh
 
     import os, sys, subprocess
     model = os.getenv("ASR_MODEL_DIR")
-    if make is None and model and not c.get("words"):
+    if make is None and len(words_in_clip(c)) < 8:
+        if not model or not (Path(model) / "model.bin").is_file():
+            production_stage("ASR_MODEL_MISSING")
+            raise SystemExit(45)
         production_stage("ASR_DE")
         script = """
 import sys, json
@@ -198,9 +212,7 @@ print(json.dumps([
                 raw = result.stdout
             except ProductionMemoryError as exc:
                 production_stage("ASR_MEMORY_LIMIT")
-                raise subprocess.SubprocessError(
-                    "ASR memory protection"
-                ) from exc
+                raise SystemExit(45) from exc
             words = [
                 dict(w, s=w["s"]+t0, e=w["e"]+t0)
                 for w in json.loads(raw)
@@ -209,15 +221,16 @@ print(json.dumps([
             c = dict(c, words=words)
             production_stage(f"ASR_WORDS_{len(words)}")
         except (
-            OSError,
-            ValueError,
+            OSError, ValueError, TypeError, KeyError,
             subprocess.SubprocessError
         ) as exc:
             production_stage(
-                "ASR_SKIPPED_" + type(exc).__name__.upper()
+                "ASR_ERROR_" + type(exc).__name__.upper()
             )
+            raise SystemExit(45) from exc
 
     if make is None:
+        production_stage(f"EDITORIAL_WORDS_{len(words_in_clip(c))}")
         verdict = editorial_check(c)
         production_stage("EDITORIAL_" + verdict)
         if verdict != "PASS":
@@ -303,8 +316,13 @@ def failure_detail(exc):
         fields.append(f"timeout={cause.timeout:g}s")
     elif isinstance(cause, OSError) and cause.errno is not None:
         fields.append(f"errno={cause.errno}")
-    elif isinstance(cause, ValueError) and str(cause) == "Export gate rejected clip":
-        fields.append("Export gate rejected clip")
+    elif isinstance(cause, ValueError) and (
+        str(cause) in ("Export gate rejected clip", "Unsupported window duration",
+                       "Invalid moment", "Invalid segments", "Segment outside window",
+                       "Invalid headline", "Invalid options")
+        or str(cause).startswith("Moment outside window: t0=")
+    ):
+        fields.append(str(cause)[:240])
     elif isinstance(cause, ToolError):
         headline, _, stderr = str(cause).partition("\n")
         command = re.search(
