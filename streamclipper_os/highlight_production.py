@@ -83,6 +83,17 @@ def report_production_stage(log_path, started):
             rb'^PRODUCTION (?:STAGE|DETAIL): ([A-Z0-9_]+)',
             raw, re.MULTILINE)
         stage = stages[-1].decode('ascii') if stages else 'STARTING'
+
+        for line in raw.splitlines():
+            if line.startswith((
+                b"RENDER_DIAGNOSTICS:",
+                b"RENDER_LANE:"
+            )):
+                print(
+                    "HIGHLIGHT: " +
+                    line.decode("ascii", errors="replace"),
+                    flush=True
+                )
         elapsed = time.monotonic() - started
         print(f'HIGHLIGHT: PROGRESS stage={stage} elapsed={elapsed:.1f}s',
               flush=True)

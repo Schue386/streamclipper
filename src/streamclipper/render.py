@@ -587,6 +587,27 @@ def render_plan_mp4(plan: dict, out_mp4: Path) -> Path:
             limit_db, lim = new_limit, limiter(new_limit)
     ln2 = f"volume={gain:.2f}dB,{comp}{lim},aresample=48000" if measured else "aresample=48000"
 
+
+    print(
+        f"RENDER_DIAGNOSTICS: "
+        f"resolution={W}x{H} fps={fps} "
+        f"duration={total:.2f} "
+        f"segments={len(segs)} "
+        f"lanes={len(lanes)} "
+        f"inputs={n_in} "
+        f"stacked={stacked} "
+        f"looped={looped} "
+        f"reuse_audio={reuse_audio}",
+        flush=True,
+    )
+    for i, lane in enumerate(lanes):
+        print(
+            f"RENDER_LANE: id={i} "
+            f"segments={len(lane['idx'])} "
+            f"frames={lane['end']-lane['a0']}",
+            flush=True,
+        )
+
     # Pass 2: video + audio
     g = []
     for L, lane in enumerate(lanes):
