@@ -76,7 +76,7 @@ def run_archive_cycle(db_path, allow_production=False):
                 mirror(local,execute)
             if result.get('status') == 'idle':
                 highlight_status = archive_one(db_path)
-                if False and allow_production and highlight_status == 'idle':
+                if allow_production and highlight_status == 'idle':
                     from maintenance import path as maintenance_path
                     if not maintenance_path(db_path,'request').exists():
                         with closing(connect(db_path)) as local:
@@ -317,7 +317,7 @@ def main():
                 else:
                     set_enabled(db, True)
                     print("PRODUCTION: ENABLED", flush=True)
-                print("PRODUCTION: v60.8.1r PARALLEL PILOT local_storage_guard=1 drained_ring_cleanup=1 spool_copy_cleanup=1 production_mode=1 capture_archive_guarded=1 recording_limit_min=30 worker_timeout_s=2700 workers_configurable=1 sequential_cycles=1 dashboard_recovery=1 low_memory_profile=1 job_diagnostics=1 shared_production_slot=1 maintenance=1 process_state_check=1 production_early_guard=1 staged_export=1 highlight_spool=1 highlight_archive=1 staged_worker=1 staged_worker_auto=1 idle_only=1 capacity_probe=1 parallel_reservation_staged=1 shared_capture_guard=1 bounded_segment_index=1 coverage_observations=1 parallel_capacity_gated=1", flush=True)
+                print("PRODUCTION: v60.8.1s PRODUCTION HOTFIX local_storage_guard=1 drained_ring_cleanup=1 spool_copy_cleanup=1 production_mode=1 capture_archive_guarded=1 recording_limit_min=30 worker_timeout_s=2700 workers_configurable=1 sequential_cycles=1 dashboard_recovery=1 low_memory_profile=1 job_diagnostics=1 shared_production_slot=1 maintenance=1 process_state_check=1 production_early_guard=1 staged_export=1 highlight_spool=1 highlight_archive=1 staged_worker=1 staged_worker_auto=1 idle_only=1 capacity_probe=1 parallel_reservation_staged=1 shared_capture_guard=1 bounded_segment_index=1 coverage_observations=1 parallel_capacity_gated=1", flush=True)
 
         recovery_pending = bool(args.persistent_history and args.execute and active)
         recovery_uncertain = False
@@ -468,7 +468,7 @@ def main():
                     if archive_thread is None or not archive_thread.is_alive():
                         archive_thread = Thread(
                             target=run_archive_cycle,
-                            args=(args.db, bool(args.execute and supervisor.execute and (not maintenance.blocked or (maintenance.production and maintenance.paused is True and not maintenance.error)) and not recovery_pending)),
+                            args=(args.db, bool(args.execute and supervisor.execute and (maintenance.production and maintenance.paused is True and not maintenance.error) and not recovery_pending)),
                             daemon=True
                         )
                         archive_thread.start()

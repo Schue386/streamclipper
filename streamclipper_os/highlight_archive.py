@@ -122,3 +122,45 @@ def form(db_path):
     production_labels={'filtered':'Redaktionell zurückgestellt','idle':'Keine Nachproduktion gestartet','running':'Produktionsauftrag reserviert','completed':'Clip dauerhaft gespeichert','retry':'Wiederholung geplant','failed':'Versuchslimit erreicht','memory_wait':'RAM-Freigabe fehlt','idle_or_reserved':'Kein freier Produktionsauftrag','claim_or_commit_uncertain':'Reservierung/Ergebnis unklar – Sicherheitsblockade','error':'Produktions-/Katalogprüfung fehlgeschlagen'}
     production += '<p>Produktionsstatus: '+escape(production_labels.get(s.get('production_status'),'nicht verfügbar'))+'</p>'
     return ('<section><h2>Highlight-Warteschlange</h2>'+production+'<p>Lokal offen: '+escape(count('local_pending'))+' | In MEGA/Turso gesichert, Produktion offen: '+escape(count('remote_pending'))+'</p><p>Unvollständige Sicherungen: '+escape(count('incomplete'))+' | Spoolfehler: '+escape(count('spool_errors'))+'</p><p>'+escape(labels.get(s['archive_status'],'Keine aktuelle Rückmeldung'))+'</p><p class="note">Gesicherte Rohfenster sind keine fertigen Clips. Nachproduktion nur ohne aktive oder wartende Aufnahme. Reservierungen nach unklarem Abbruch bleiben gesperrt.</p></section>').encode('utf-8')
+
+
+def discard_spool_errors(db_path):
+    """Explicitly discard failed local spool entries only."""
+    root = spool_root(db_path)
+
+    if root.is_symlink():
+        raise ValueError("Unsafe spool root")
+
+    if not root.exists():
+        return 0
+
+    if not root.is_dir():
+        raise ValueError("Invalid spool root")
+
+    if queue.entries(root):
+        raise ValueError("Local highlights still pending")
+
+    if any(p.name.startswith(".incoming-")
+           for p in root.iterdir()):
+        raise ValueError("Incomplete staging exists")
+
+    deleted = 0
+
+    for entry in sorted(root.iterdir()):
+        if not entry.name.startswith(".error-"):
+            continue
+
+        if entry.is_symlink():
+            entry.unlink()
+        elif entry.is_dir():
+            shutil.rmtree(entry)
+        elif entry.is_file():
+            entry.unlink()
+        else:
+            raise ValueError("Unsupported spool entry")
+
+        deleted += 1
+        print("MAINTENANCE: SPOOL ERROR DISCARDED",
+              entry.name, flush=True)
+
+    return deleted

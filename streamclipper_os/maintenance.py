@@ -214,6 +214,59 @@ class Maintenance:
         req=read_file(path(self.db_path,'request'))
         action=req.get('action')
         if action=='pause': self.blocked=True; self.ready=False
+        if action == 'discard_spool_errors':
+            self.ready = False
+            self.blocked = True
+            try:
+                if (
+                    self.paused is not True
+                    or self.production
+                    or recovery
+                    or not supervisor.execute
+                    or supervisor.active
+                    or self.groups
+                    or self.orphan_groups
+                    or supervisor.archive_busy
+                ):
+                    raise ValueError("Cleanup not eligible")
+
+                if req.get('confirmed') != 'yes':
+                    raise ValueError("Confirmation required")
+
+                rows = remote([
+                    ("SELECT CASE WHEN "
+                     "EXISTS(SELECT 1 FROM maintenance_v1 "
+                     "WHERE id=1 AND paused=1) "
+                     "AND EXISTS(SELECT 1 FROM production_mode_v1 "
+                     "WHERE id=1 AND enabled=0) "
+                     "AND NOT EXISTS(SELECT 1 FROM clip_jobs "
+                     "WHERE status IN ('queued','running')) "
+                     "AND NOT EXISTS(SELECT 1 FROM "
+                     "highlight_attempts_v1 WHERE state='running') "
+                     "THEN 1 ELSE 0 END", ())
+                ])
+
+                if not scalar(rows[0]):
+                    raise ValueError("Remote cleanup blocked")
+
+                from highlight_archive import discard_spool_errors
+                deleted = discard_spool_errors(self.db_path)
+
+                print("MAINTENANCE: SPOOL CLEANUP",
+                      deleted, flush=True)
+
+                self.error = None
+                self.next_ready_try = 0.
+
+            except Exception as exc:
+                self.error = type(exc).__name__
+                print("MAINTENANCE: SPOOL CLEANUP FAILED",
+                      self.error, flush=True)
+            finally:
+                path(self.db_path, 'request').unlink(
+                    missing_ok=True
+                )
+
         if self.paused is None or action in ('pause','resume','produce','stop_production'):
             if time.monotonic()-self.last_remote_try>=5:
                 self.last_remote_try=time.monotonic()
@@ -331,6 +384,42 @@ def form(db,monitor,csrf):
             out+='<button type="submit">'+label+'</button></form>'
         elif s.get('paused'):
             out+='<form method="post" action="/maintenance"><input type="hidden" name="action" value="resume"><input type="hidden" name="csrf" value="'+escape(csrf,quote=True)+'"><p><label><input type="checkbox" name="confirmed" value="yes" required> Wartung abbrechen; kein Deployment läuft.</label></p><button>Wartung abbrechen</button></form>'
+    if (
+        s.get('paused') is True
+        and not s.get('production')
+        and not s.get('pending')
+        and not monitor.get('unresolved')
+        and monitor.get('phase') == 'running'
+    ):
+        from highlight_archive import snapshot
+        h = snapshot(db)
+        errors = h.get('spool_errors')
+
+        if (
+            isinstance(errors, int)
+            and errors > 0
+            and h.get('local_pending') == 0
+            and h.get('incomplete') == 0
+            and h.get('remote_running') == 0
+        ):
+            out += (
+                '<form method="post" action="/maintenance">'
+                '<input type="hidden" name="action" '
+                'value="discard_spool_errors">'
+                '<input type="hidden" name="csrf" value="'
+                + escape(csrf, quote=True) + '">'
+                '<p><strong>' + str(errors)
+                + ' lokale Spoolfehler</strong></p>'
+                '<p><label><input type="checkbox" '
+                'name="confirmed" value="yes" required> '
+                'Ich akzeptiere den Verlust der fehlerhaften '
+                'lokalen Dateien. Gesicherte Highlights bleiben '
+                'erhalten.</label></p>'
+                '<button type="submit">'
+                'Spoolfehler ignorieren und löschen'
+                '</button></form>'
+            )
+
     return (out+'</section>').encode('utf-8')
 
 
@@ -346,17 +435,20 @@ def handle(handler,db,monitor_reader,csrf):
         fields=parse_qs(raw.decode('utf-8'),strict_parsing=True,max_num_fields=3,keep_blank_values=True)
         if any(len(v)!=1 for v in fields.values()) or set(fields)-{'action','csrf','confirmed'}: raise ValueError()
         action=fields['action'][0]
-        if action not in ('pause','resume','produce','stop_production'): raise ValueError()
+        if action not in ('pause','resume','produce','stop_production','discard_spool_errors'): raise ValueError()
         if not hmac.compare_digest(fields['csrf'][0].encode(),csrf.encode()): return handler.respond(403,b'Invalid token')
-        if action=='resume' and fields.get('confirmed')!=['yes']: return handler.respond(403,b'Confirmation required')
+        if action in ('resume','discard_spool_errors') and fields.get('confirmed')!=['yes']: return handler.respond(403,b'Confirmation required')
     except (KeyError,ValueError,UnicodeError,OSError): return handler.respond(400,b'Invalid request')
     monitor=monitor_reader(); s=state(db,monitor)
     if monitor.get('unresolved') or monitor.get('phase')!='running' or s.get('pending') or not (
+        (action=='discard_spool_errors'
+         and s.get('paused') is True
+         and not s.get('production')) or
         (action=='produce' and s.get('ready') and not s.get('production')) or
         (action=='stop_production' and s.get('production')) or
         (action in ('pause','resume') and not s.get('production') and s.get('paused') is (action=='resume'))):
         return handler.respond(409,b'State changed; reload dashboard')
-    try: write_file(path(db,'request'),dict(action=action,at=time.time()),exclusive=True)
+    try: write_file(path(db,'request'),dict(action=action,at=time.time(),confirmed=fields.get('confirmed',[''])[0]),exclusive=True)
     except FileExistsError: return handler.respond(409,b'Request already pending')
     except OSError: return handler.respond(503,b'Request unavailable')
     handler.send_response(303); handler.send_header('Location','/'); handler.send_header('Content-Length','0'); handler.send_header('Cache-Control','no-store'); handler.end_headers()
