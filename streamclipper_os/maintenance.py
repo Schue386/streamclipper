@@ -1,5 +1,6 @@
 """Durable, fail-closed maintenance drain. Only the coordinator writes Turso."""
 import hmac
+import hashlib
 import json
 import os
 import sqlite3
@@ -67,6 +68,52 @@ def write_file(p, value, exclusive=False):
         if tmp is not None: tmp.unlink(missing_ok=True)
 
 
+def request_maintenance(db, reason):
+    """Independent, fail-closed intent; never overwrite another user's request."""
+    try:
+        write_file(path(db,'safety'),dict(reason=reason,at=time.time()),exclusive=True)
+    except FileExistsError:
+        pass
+
+
+def pending_stop(db):
+    return path(db,'safety').exists()
+
+
+# A legacy reservation has no lease/instance identity. A timeout alone cannot
+# establish termination. Only an explicit operator confirmation may release it.
+LEGACY_READ = """SELECT a.id,a.owner,a.attempts FROM highlight_attempts_v1 a
+ JOIN highlight_queue_v1 q ON q.id=a.id
+ WHERE a.state='running' AND q.status='pending'
+ AND NOT EXISTS(SELECT 1 FROM highlight_results_v1 r WHERE r.id=a.id)"""
+LEGACY_RELEASE = """UPDATE highlight_attempts_v1
+ SET state=CASE WHEN attempts>=3 THEN 'failed' ELSE 'retry' END,
+ retry_at=?,error='Operator confirmed prior worker stopped'
+ WHERE id=? AND owner=? AND attempts=? AND state='running'
+ AND EXISTS(SELECT 1 FROM maintenance_v1 WHERE id=1 AND paused=1)
+ AND EXISTS(SELECT 1 FROM production_mode_v1 WHERE id=1 AND enabled=0)
+ AND NOT EXISTS(SELECT 1 FROM clip_jobs WHERE status='running')
+ AND EXISTS(SELECT 1 FROM highlight_queue_v1 q
+            WHERE q.id=highlight_attempts_v1.id AND q.status='pending')
+ AND NOT EXISTS(SELECT 1 FROM highlight_results_v1 r
+                WHERE r.id=highlight_attempts_v1.id)
+ RETURNING state"""
+
+
+def legacy_claim():
+    from highlight_archive import row_values
+    rows=row_values(remote([(LEGACY_READ,())])[0])
+    if len(rows)!=1: return None
+    hid,owner,attempt=rows[0]
+    if not isinstance(hid,str) or not isinstance(owner,str) or attempt not in (1,2,3):
+        raise ValueError('Invalid recovery identity')
+    return hid,owner,attempt
+
+
+def claim_key(row):
+    return hashlib.sha256(json.dumps(row,separators=(',',':')).encode()).hexdigest()
+
+
 def remote(statements):
     from turso_store import execute
     return execute(statements)
@@ -97,7 +144,9 @@ def local_blockers(db, active, groups, archive_busy, result, diagnostics, recove
     if count: reasons.append(f'{count} qualitätsgeprüfte Clips ohne bestätigtes Archiv')
     if imports_failed: reasons.append('Clip-Import meldete Fehler; lokale Dateien prüfen')
     h=result.get('highlights')
-    if h is not None:
+    if h is None:
+        reasons.append('Highlight-Sicherung nicht prüfbar')
+    else:
         if h.get('remote_running') is None or h.get('remote_running'):
             reasons.append('Produktionsreservierung aktiv oder nicht prüfbar')
         if h.get('production_status') in ('error','claim_or_commit_uncertain'):
@@ -182,12 +231,14 @@ class Maintenance:
         self.production=False; self.ready=False; self.blocked=enabled; self.error=None; self.groups=set(); self.imports_failed=False
         self.last_remote_try=0.; self.next_ready_try=0.
         self.orphan_groups=set(); self.group_checks={}; self.zombie_groups_cleared=0
+        self.local_stopped=False; self.recovery_key=None; self.next_recovery_try=0.
+        self.safety_reason=None
         if enabled:
             # Never reuse a previous process's ready indicator.
             self.publish(['Wartungszustand wird geladen'])
 
     def publish(self,reasons):
-        try: write_file(path(self.db_path,'state'),dict(at=time.time(),paused=self.paused,production=self.production,ready=self.ready,blocked=self.blocked,reasons=reasons,error=self.error,live_groups=sum(v=='live' for v in self.group_checks.values()),unknown_groups=sum(v=='unknown' for v in self.group_checks.values()),zombie_groups_cleared=self.zombie_groups_cleared))
+        try: write_file(path(self.db_path,'state'),dict(at=time.time(),paused=self.paused,production=self.production,ready=self.ready,blocked=self.blocked,reasons=reasons,error=self.error,live_groups=sum(v=='live' for v in self.group_checks.values()),unknown_groups=sum(v=='unknown' for v in self.group_checks.values()),zombie_groups_cleared=self.zombie_groups_cleared,local_stopped=self.local_stopped,recovery_key=self.recovery_key,safety_reason=self.safety_reason))
         except OSError: pass
 
     def remember(self, supervisor):
@@ -213,7 +264,58 @@ class Maintenance:
         self.remember(supervisor)
         req=read_file(path(self.db_path,'request'))
         action=req.get('action')
-        if action=='pause': self.blocked=True; self.ready=False
+
+        # Also accept pause while production or recovery is active. The safety
+        # intent wins over a pending resume/produce request and survives retries.
+        if action=='pause':
+            request_maintenance(self.db_path,'Bediener: Wartung angefordert')
+        if pending_stop(self.db_path):
+            self.blocked=True; self.ready=False
+            supervisor.maintenance_blocked=True
+            self.safety_reason=read_file(path(self.db_path,'safety')).get('reason','Wartung angefordert')
+            if time.monotonic()-self.last_remote_try>=5:
+                self.last_remote_try=time.monotonic()
+                try:
+                    remote([(SCHEMA,()),(INIT,(time.time(),)),(MODE_SCHEMA,()),(MODE_INIT,())])
+                    states=remote([(MODE_OFF,()),(SET,(1,time.time())),(READ,()),(MODE_READ,())])
+                    if scalar(states[0]) or not scalar(states[1]) or not scalar(states[2]) or scalar(states[3]):
+                        raise ValueError('Pause not confirmed')
+                    self.paused=True; self.production=False; self.error=None
+                    self.next_ready_try=0.
+                    # Discard stale ordinary commands; safety has precedence.
+                    path(self.db_path,'request').unlink(missing_ok=True)
+                    path(self.db_path,'safety').unlink(missing_ok=True)
+                    print('MAINTENANCE: SAFE PAUSE CONFIRMED',flush=True)
+                except Exception as exc:
+                    self.error=type(exc).__name__
+            return
+        if action=='recover_highlight':
+            self.ready=False; self.blocked=True
+            supervisor.maintenance_blocked=True
+            try:
+                if (self.paused is not True or self.production or recovery
+                    or supervisor.active or self.groups or supervisor.archive_busy
+                    or req.get('confirmed')!='yes'):
+                    raise ValueError('Recovery not eligible')
+                row=legacy_claim()
+                if row is None or not hmac.compare_digest(claim_key(row),str(req.get('key',''))):
+                    raise ValueError('Reservation changed')
+                from highlight_archive import row_values
+                hid,owner,attempt=row
+                rows=row_values(remote([(LEGACY_RELEASE,(int(time.time()),hid,owner,attempt))])[0])
+                if rows!=[('failed' if attempt==3 else 'retry',)]:
+                    raise ValueError('Recovery not confirmed')
+                self.error=None; self.next_ready_try=0.
+                print('MAINTENANCE: LEGACY RESERVATION RECOVERED',hid[:12],flush=True)
+            except Exception as exc:
+                # The remote READY statement still guards the reservation.
+                # A lost response must not permanently poison maintenance.
+                self.error=None
+                print('MAINTENANCE: LEGACY RECOVERY NOT CONFIRMED',type(exc).__name__,flush=True)
+            finally:
+                self.recovery_key=None
+                path(self.db_path,'request').unlink(missing_ok=True)
+            return
         if action == 'discard_spool_errors':
             self.ready = False
             self.blocked = True
@@ -275,18 +377,27 @@ class Maintenance:
                         states=remote([(SCHEMA,()),(INIT,(time.time(),)),(MODE_SCHEMA,()),(MODE_INIT,()),(READ,()),(MODE_READ,())])
                         self.production=scalar(states[-1])
                         self.paused=scalar(states[-2])
+                        # Startup: a durable reservation without this instance's
+                        # archive thread is uncertain. Block before starting work.
+                        from highlight_archive import row_values
+                        running=row_values(remote([("SELECT COUNT(*) FROM highlight_attempts_v1 WHERE state='running'",())])[0])
+                        if running!=[(0,)] and not supervisor.archive_busy:
+                            request_maintenance(self.db_path,'Ungeklärte Produktionsreservierung beim Start')
+                            self.blocked=True; self.ready=False; supervisor.maintenance_blocked=True
+                            return
                     if action in ('produce','stop_production'):
                         if action=='produce':
                             if recovery or not supervisor.execute or self.paused is not True or supervisor.active or self.orphan_groups or supervisor.archive_busy or not (self.ready or self.production):
                                 raise ValueError('Production not eligible')
                             self.production=scalar(remote([(MODE_ON,())])[0])
+                            self.safety_reason=None
                         else:
                             self.production=scalar(remote([(MODE_OFF,())])[0])
                         path(self.db_path,'request').unlink(missing_ok=True)
                         self.ready=False; self.next_ready_try=0.
                     if action in ('pause','resume'):
                         if self.production: raise ValueError('Stop production first')
-                        if action=='resume' and (recovery or not supervisor.execute or self.paused is not True):
+                        if action=='resume' and (recovery or not supervisor.execute or self.paused is not True or self.safety_reason and not self.ready):
                             # Never clear a separate recovery or execution safety gate.
                             if self.paused is False and not recovery and supervisor.execute:
                                 pass  # idempotent retry after a confirmed write
@@ -303,9 +414,11 @@ class Maintenance:
                 except Exception as exc:
                     self.error=type(exc).__name__
                     self.ready=False
+                    if action is None:
+                        self.paused=None  # retry the entire startup read
                     # An uncertain write must never cause a new launch.
                     self.blocked=True
-        self.blocked=bool(self.paused is not False or self.error or path(self.db_path,'request').exists() or self.orphan_groups)
+        self.blocked=bool(self.paused is not False or self.error or path(self.db_path,'request').exists() or pending_stop(self.db_path) or self.orphan_groups)
         supervisor.maintenance_blocked=self.blocked
 
     def after(self,db,supervisor,archive_busy,result,diagnostics,recovery):
@@ -315,8 +428,19 @@ class Maintenance:
         imports=result.get('supervisor',{}).get('imports',[])
         if isinstance(imports,list) and any(x.get('errors',0) or x.get('reason')=='file limit exceeded' for x in imports if isinstance(x,dict)):
             self.imports_failed=True
+        self.local_stopped=not bool(supervisor.active or self.groups or archive_busy)
+        h=result.get('highlights') or {}
+        if ((self.production or self.paused is False)
+            and not archive_busy and h.get('remote_running')):
+            request_maintenance(self.db_path,'Produktionsreservierung ohne lokalen Arbeitsauftrag')
+        if pending_stop(self.db_path):
+            self.blocked=True; self.ready=False
+            supervisor.maintenance_blocked=True
+            self.safety_reason=read_file(path(self.db_path,'safety')).get('reason','Wartung angefordert')
         reasons=[]
-        if self.production:
+        if pending_stop(self.db_path):
+            reasons.append('Sicherheitswartung aktiv – neue lokale Aufträge gesperrt; Cloud-Bestätigung offen')
+        elif self.production:
             self.ready=False
             reasons.append('Clip-Produktion aktiv – Aufnahmen und Deployment gesperrt')
         elif self.blocked:
@@ -338,6 +462,24 @@ class Maintenance:
                 reasons.append(f'Alte Prozessgruppen: {live} aktiv, {unknown} nicht sicher prüfbar')
             if reasons: self.ready=False
         else: self.ready=False
+        # Expose an exact reservation fingerprint only after local quiescence.
+        # This is not permission to assume a remote worker is dead.
+        if (self.paused is True and not self.production and self.local_stopped
+            and not recovery and h.get('remote_running')==1
+            and not pending_stop(self.db_path)):
+            if time.monotonic()>=self.next_recovery_try:
+                self.next_recovery_try=time.monotonic()+30
+                try:
+                    row=legacy_claim()
+                    self.recovery_key=claim_key(row) if row else None
+                except Exception:
+                    self.recovery_key=None
+        else:
+            self.recovery_key=None; self.next_recovery_try=0.
+        if self.safety_reason and self.blocked:
+            reasons.insert(0,self.safety_reason)
+        if self.paused is False and not self.blocked:
+            self.safety_reason=None
         self.publish(reasons)
         result['maintenance']={'paused':self.paused,'production':self.production,'ready':self.ready,'blocked':self.blocked,'reasons':reasons}
 
@@ -346,9 +488,12 @@ def state(db,monitor):
     s=read_file(path(db,'state'))
     try: fresh=0<=time.time()-float(s['at'])<=45
     except (KeyError,ValueError,TypeError): fresh=False
-    pending=path(db,'request').exists()
+    pending=path(db,'request').exists() or pending_stop(db)
     if not fresh or monitor.get('phase')!='running':
-        return dict(paused=None,ready=False,blocked=True,pending=pending,reasons=['Keine aktuelle Wartungsrückmeldung'])
+        return dict(paused=None,ready=False,blocked=True,pending=pending,reasons=['Keine aktuelle Wartungsrückmeldung; keine Deployment-Freigabe'])
+    if pending_stop(db):
+        s.update(ready=False,blocked=True)
+
     s['pending']=pending
     if pending or monitor.get('unresolved'):
         s['ready']=False
@@ -360,7 +505,8 @@ def form(db,monitor,csrf):
     if s.get('pending'): title='Wartungsanforderung wird verarbeitet'
     elif s.get('production'): title='Clip-Produktion – Aufnahmen gesperrt'
     elif s.get('ready'): title='Wartungsbereit – Deployment möglich'
-    elif s.get('paused') is True: title='Wartung vorbereitet – Abschluss läuft'
+    elif s.get('paused') is True and s.get('local_stopped'): title='Wartungsmodus aktiv – Cloud-Freigabe offen'
+    elif s.get('paused') is True: title='Wartungsmodus aktiv – laufende Arbeit wird abgeschlossen'
     elif monitor.get('unresolved'): title='Auftragswiederherstellung erforderlich – Wartung gesperrt'
     elif s.get('paused') is False and not s.get('blocked') and monitor.get('recording')=='enabled': title='Normalbetrieb'
     else: title='Wartungszustand wird geprüft'
@@ -368,8 +514,13 @@ def form(db,monitor,csrf):
     for reason in s.get('reasons',[]): out+='<p class="note">'+escape(str(reason))+'</p>'
     if s.get('zombie_groups_cleared'):
         out+='<p class="note">Beendete Zombie-Gruppen erkannt: '+escape(str(s['zombie_groups_cleared']))+'</p>'
+    if not s.get('ready') and not pending_stop(db) and (s.get('production') or s.get('paused') is None or s.get('pending') or monitor.get('unresolved')):
+        out+='<form method="post" action="/maintenance"><input type="hidden" name="action" value="pause"><input type="hidden" name="csrf" value="'+escape(csrf,quote=True)+'"><button type="submit">Sicherheitswartung anfordern</button></form>'
     if monitor.get('unresolved'):
-        out+='<p class="note">Wartungssteuerung erst nach sicherer Auftragswiederherstellung verfügbar.</p>'
+        out+='<p class="note">Wartung kann angefordert werden; Freigabe erst nach sicherer Auftragswiederherstellung.</p>'
+    if s.get('recovery_key') and not s.get('pending') and not monitor.get('unresolved'):
+        out+='<form method="post" action="/maintenance"><input type="hidden" name="action" value="recover_highlight"><input type="hidden" name="csrf" value="'+escape(csrf,quote=True)+'"><input type="hidden" name="key" value="'+escape(s['recovery_key'],quote=True)+'"><p>Alte Clip-Reservierung ohne bestätigtes Ergebnis.</p><p><label><input type="checkbox" name="confirmed" value="yes" required> Ich habe überprüft, dass alle früheren Instanzen und eventuell verwaisten Produktionsprozesse beendet sind, keine externen Worker laufen und kein Deployment aktiv ist.</label></p><button>Alte Reservierung wiederherstellen</button></form>'
+
     if s.get('ready'): out+='<p>Neue Aufnahmen gesperrt. Vor dem Deployment diesen Status prüfen. Nach dem Update den Betrieb erst freigeben, wenn die alte Instanz beendet ist.</p>'
     if not s.get('pending') and not monitor.get('unresolved') and monitor.get('phase')=='running' and (s.get('production') or s.get('ready')):
         action='stop_production' if s.get('production') else 'produce'
@@ -382,7 +533,7 @@ def form(db,monitor,csrf):
             out+='<form method="post" action="/maintenance"><input type="hidden" name="action" value="'+action+'"><input type="hidden" name="csrf" value="'+escape(csrf,quote=True)+'">'
             if action=='resume': out+='<p><label><input type="checkbox" name="confirmed" value="yes" required> Keine alte Instanz nimmt mehr auf; kein Deployment läuft.</label></p>'
             out+='<button type="submit">'+label+'</button></form>'
-        elif s.get('paused'):
+        elif s.get('paused') and not s.get('safety_reason'):
             out+='<form method="post" action="/maintenance"><input type="hidden" name="action" value="resume"><input type="hidden" name="csrf" value="'+escape(csrf,quote=True)+'"><p><label><input type="checkbox" name="confirmed" value="yes" required> Wartung abbrechen; kein Deployment läuft.</label></p><button>Wartung abbrechen</button></form>'
     if (
         s.get('paused') is True
@@ -432,23 +583,31 @@ def handle(handler,db,monitor_reader,csrf):
         if not 1<=size<=2048: raise ValueError()
         handler.connection.settimeout(15); raw=handler.rfile.read(size)
         if len(raw)!=size: raise ValueError()
-        fields=parse_qs(raw.decode('utf-8'),strict_parsing=True,max_num_fields=3,keep_blank_values=True)
-        if any(len(v)!=1 for v in fields.values()) or set(fields)-{'action','csrf','confirmed'}: raise ValueError()
+        fields=parse_qs(raw.decode('utf-8'),strict_parsing=True,max_num_fields=4,keep_blank_values=True)
+        if any(len(v)!=1 for v in fields.values()) or set(fields)-{'action','csrf','confirmed','key'}: raise ValueError()
         action=fields['action'][0]
-        if action not in ('pause','resume','produce','stop_production','discard_spool_errors'): raise ValueError()
+        if action not in ('pause','resume','produce','stop_production','discard_spool_errors','recover_highlight'): raise ValueError()
         if not hmac.compare_digest(fields['csrf'][0].encode(),csrf.encode()): return handler.respond(403,b'Invalid token')
-        if action in ('resume','discard_spool_errors') and fields.get('confirmed')!=['yes']: return handler.respond(403,b'Confirmation required')
+        if action in ('resume','discard_spool_errors','recover_highlight') and fields.get('confirmed')!=['yes']: return handler.respond(403,b'Confirmation required')
     except (KeyError,ValueError,UnicodeError,OSError): return handler.respond(400,b'Invalid request')
     monitor=monitor_reader(); s=state(db,monitor)
+    if action=='pause':
+        try: request_maintenance(db,'Bediener: Wartung angefordert')
+        except OSError: return handler.respond(503,b'Request unavailable')
+        handler.send_response(303); handler.send_header('Location','/'); handler.send_header('Content-Length','0'); handler.send_header('Cache-Control','no-store'); handler.end_headers()
+        return
     if monitor.get('unresolved') or monitor.get('phase')!='running' or s.get('pending') or not (
+        (action=='recover_highlight' and s.get('recovery_key') and s.get('local_stopped')
+         and s.get('paused') is True and not s.get('production')
+         and hmac.compare_digest(str(s['recovery_key']),fields.get('key',[''])[0])) or
         (action=='discard_spool_errors'
          and s.get('paused') is True
          and not s.get('production')) or
         (action=='produce' and s.get('ready') and not s.get('production')) or
         (action=='stop_production' and s.get('production')) or
-        (action in ('pause','resume') and not s.get('production') and s.get('paused') is (action=='resume'))):
+        (action=='resume' and not s.get('production') and s.get('paused') is True and (s.get('ready') or not s.get('safety_reason')))):
         return handler.respond(409,b'State changed; reload dashboard')
-    try: write_file(path(db,'request'),dict(action=action,at=time.time(),confirmed=fields.get('confirmed',[''])[0]),exclusive=True)
+    try: write_file(path(db,'request'),dict(action=action,at=time.time(),confirmed=fields.get('confirmed',[''])[0],key=fields.get('key',[''])[0]),exclusive=True)
     except FileExistsError: return handler.respond(409,b'Request already pending')
     except OSError: return handler.respond(503,b'Request unavailable')
     handler.send_response(303); handler.send_header('Location','/'); handler.send_header('Content-Length','0'); handler.send_header('Cache-Control','no-store'); handler.end_headers()

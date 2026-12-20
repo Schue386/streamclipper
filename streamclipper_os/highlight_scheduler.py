@@ -259,6 +259,9 @@ def run_one(db_path,execute=None,decode=row_values,renderer=prepare_and_render,a
                 )
                 return "filtered"
             diagnostic = production_error_tail(tmp)
+            if 'ProductionMemoryError' in diagnostic:
+                from maintenance import request_maintenance
+                request_maintenance(db_path,'RAM-Schutz hat Clip-Produktion abgebrochen')
             if diagnostic:
                 error += '\\nWORKER LOG:\\n' + diagnostic
             print(f'HIGHLIGHT: FAILED {hid[:12]} {error}',flush=True)
@@ -270,6 +273,8 @@ def run_one(db_path,execute=None,decode=row_values,renderer=prepare_and_render,a
         return 'completed'
     except Exception as exc:
         print(f'HIGHLIGHT: UNCERTAIN {hid[:12]} phase={phase} error={type(exc).__name__}',flush=True)
+        from maintenance import request_maintenance
+        request_maintenance(db_path,'Produktionsreservierung oder Ergebnis nicht bestätigt')
         return 'claim_or_commit_uncertain'
     finally:
         if cleanup:shutil.rmtree(tmp,ignore_errors=True)
