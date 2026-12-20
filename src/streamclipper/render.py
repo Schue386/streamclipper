@@ -322,6 +322,78 @@ def _finish_audio_mix(
     return g, cur
 
 
+def _serial_video_render(segs, lanes, main, overlay, mmeta, canvas, fps,
+                         lane_input, cache, ln2, rdir, tmp, name):
+    """Render one cut at a time; mux video without another encode."""
+    base = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
+    video = ["-c:v", "libx264", "-profile:v", "high", "-preset", "ultrafast",
+             "-crf", "20", "-maxrate", "12M", "-bufsize", "24M",
+             "-pix_fmt", "yuv420p", "-r", str(fps), "-g", "60",
+             "-video_track_timescale", "90000"]
+    lane_of = {i: L for L, lane in enumerate(lanes) for i in lane["idx"]}
+    offset, pieces, graphs, entries = 0, [], [], []
+    def verify(path, n):
+        info = json.loads(run_cmd(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0",
+             "-show_streams", "-of", "json", str(path)], "verify rendered frames").stdout)
+        v = info["streams"][0]
+        if (int(v.get("nb_frames", 0)) != n or
+                [v["width"], v["height"]] != list(canvas) or
+                v.get("codec_name") != "h264" or v.get("profile") != "High" or
+                v.get("pix_fmt") != "yuv420p" or v.get("sample_aspect_ratio") != "1:1" or
+                v.get("r_frame_rate") != f"{fps}/1" or
+                v.get("time_base") != "1/90000" or
+                int(v.get("duration_ts", 0)) != n * (90000 // fps)):
+            raise ToolError("Serial render frame/format mismatch")
+
+    playlist = rdir / "serial.ffconcat"
+    try:
+        for i, seg in enumerate(segs):
+            L = lane_of[i]
+            a, n = seg["a"] - lanes[L]["a0"], seg["n"]
+            inp = lane_input(L, main)
+            zf = ""
+            if abs(seg["zoom"] - 1.0) > 0.01:
+                mw, mh = mmeta["width"], mmeta["height"]
+                zf = f",scale={int(mw * seg['zoom']) & ~1}:{int(mh * seg['zoom']) & ~1},crop={mw}:{mh}"
+            cut = (f"fps={fps},setsar=1,tpad=stop_mode=clone:stop_duration=0.5,"
+                   f"trim=start_frame={a}:end_frame={a+n},setpts=PTS-STARTPTS")
+            graph = f"[0:v]{cut}{zf}[m]"
+            if overlay:
+                inp += lane_input(L, overlay)
+                graph += f";[1:v]{cut}[o];[o][m]vstack=inputs=2[stk]"
+            else:
+                graph += ";[m]null[stk]"
+            graph += (f";[stk]settb=1/{fps},setpts=N+{offset},"
+                      "ass=clip.ass:fontsdir=../_fonts,setpts=PTS-STARTPTS,setsar=1,format=yuv420p[vout]")
+            piece = rdir / f"serial_{i:03d}.mp4"
+            pieces.append(piece)
+            print(f"RENDER_DIAGNOSTICS: serial_piece={i+1}/{len(segs)} frames={n} offset={offset}", flush=True)
+            run_cmd(base + inp + ["-filter_complex", graph, "-map", "[vout]", "-an",
+                    "-frames:v", str(n)] + video + [str(piece.resolve())],
+                    f"serial video piece {i+1} of {name}", cwd=rdir)
+            verify(piece, n)
+            us = round((offset + n) * 1_000_000 / fps) - round(offset * 1_000_000 / fps)
+            entries.append(f"file '{piece.name}'\nduration {us / 1_000_000:.6f}\n")
+            graphs.append(graph)
+            offset += n
+        playlist.write_text("ffconcat version 1.0\n" + "".join(entries), encoding="utf-8")
+        print("RENDER_DIAGNOSTICS: serial_mux=video_copy_audio_aac", flush=True)
+        audio = f"[1:a]{ln2}[aout]"
+        run_cmd(base + ["-f", "concat", "-safe", "1", "-i", playlist.name,
+                "-i", str(cache.resolve()), "-filter_complex", audio,
+                "-map", "0:v:0", "-map", "[aout]", "-c:v", "copy",
+                "-video_track_timescale", "90000", "-c:a", "aac", "-b:a", "192k",
+                "-ar", "48000", "-movflags", "+faststart", str(tmp)],
+                f"serial MP4 mux of {name}", cwd=rdir)
+        verify(tmp, offset)
+    finally:
+        for piece in pieces:
+            piece.unlink(missing_ok=True)
+        playlist.unlink(missing_ok=True)
+    return "\n".join(f"# serial piece {i+1}\n{g}" for i, g in enumerate(graphs)) + "\n# mux\n" + audio
+
+
 def render_plan_mp4(plan: dict, out_mp4: Path) -> Path:
     """
     ClipPlan -> ready-to-post MP4 (1080x1920 or 1080x1080, 30 fps, H.264 High, AAC 48 kHz,
@@ -688,53 +760,60 @@ def render_plan_mp4(plan: dict, out_mp4: Path) -> Path:
 
     tmp = out_mp4.with_name(out_mp4.stem + ".part.mp4")
     print(f"Rendering {fwd(out_mp4)} ({total:.2f}s, {len(segs)} pieces, {layout} {ratio}) ...")
-    run_cmd(
-        [
-            "ffmpeg",
-            "-y",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            *inputs,
-            *sfx_inputs,
-            *bgm_inputs,
-            *brand_inputs,
-            *_graph_args(gfile.name),
-            "-map",
-            "[vout]",
-            "-map",
-            "[aout]",
-            "-c:v",
-            "libx264",
-            "-profile:v",
-            "high",
-            "-preset",
-            "ultrafast" if render_low_memory_worker() else "medium",
-            "-crf",
-            "20",
-            "-maxrate",
-            "12M",
-            "-bufsize",
-            "24M",
-            "-pix_fmt",
-            "yuv420p",
-            "-r",
-            str(fps),
-            "-g",
-            "60",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "192k",
-            "-ar",
-            "48000",
-            "-movflags",
-            "+faststart",
-            str(tmp),
-        ],
-        f"MP4 render of {name}",
-        cwd=rdir,
-    )
+    if render_low_memory_worker() and reuse_audio and not looped and kit is None and not z_main and not z_ov:
+        actual = _serial_video_render(segs, lanes, main, overlay if stacked else None,
+                                      mmeta, (W, H), fps, lane_input, cache, ln2,
+                                      rdir, tmp, name)
+        gfile.write_text(actual, encoding="utf-8")
+        shutil.copy2(gfile, out_mp4.with_name(f"{out_mp4.stem}.graph.txt"))
+    else:
+        run_cmd(
+            [
+                "ffmpeg",
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                *inputs,
+                *sfx_inputs,
+                *bgm_inputs,
+                *brand_inputs,
+                *_graph_args(gfile.name),
+                "-map",
+                "[vout]",
+                "-map",
+                "[aout]",
+                "-c:v",
+                "libx264",
+                "-profile:v",
+                "high",
+                "-preset",
+                "ultrafast" if render_low_memory_worker() else "medium",
+                "-crf",
+                "20",
+                "-maxrate",
+                "12M",
+                "-bufsize",
+                "24M",
+                "-pix_fmt",
+                "yuv420p",
+                "-r",
+                str(fps),
+                "-g",
+                "60",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                "-ar",
+                "48000",
+                "-movflags",
+                "+faststart",
+                str(tmp),
+            ],
+            f"MP4 render of {name}",
+            cwd=rdir,
+        )
     os.replace(tmp, out_mp4)
 
     sw = plan.get("source_window") or {}
